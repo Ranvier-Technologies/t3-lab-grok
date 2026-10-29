@@ -11,6 +11,26 @@ from journal import Journal
 from test_core import ENV, OWNER, OTHER, repo
 
 
+def shell_thread(thread_id, projection):
+    """Shell row derived from a fixture projection, matching the fields the engine reads."""
+    thread = projection.get("thread") or {}
+    runs = projection.get("runs") or []
+    active = [run for run in runs if run.get("status") in {"preparing", "starting", "running", "waiting"}]
+    run = max(active, key=lambda item: item.get("ordinal", 0), default=None)
+    pending = None
+    if run is not None:
+        nodes = {node.get("id") for node in projection.get("nodes", []) if node.get("runId") == run.get("id")}
+        pending = next((request for request in projection.get("runtimeRequests", [])
+                        if request.get("nodeId") in nodes and request.get("status") == "pending"), None)
+    status = run.get("status") if run else None
+    return {"id": thread.get("id") or thread_id, "projectId": thread.get("projectId"), "title": thread.get("title"),
+            "modelSelection": thread.get("modelSelection"), "runtimeMode": thread.get("runtimeMode"),
+            "worktreePath": thread.get("worktreePath"), "activityRunStatus": status,
+            "activeRunId": run.get("id") if status in {"preparing", "starting", "running"} else None,
+            "pendingRuntimeRequest": None if pending is None else {"id": pending.get("id"), "kind": pending.get("kind")},
+            "pendingBackgroundTasks": []}
+
+
 class FakeClient:
     projects = []
     calls = []
@@ -27,7 +47,7 @@ class FakeClient:
         return {"environmentId": self.target.environment_id, "orchestrationProtocolVersion": 2}
 
     async def shell(self):
-        return {"projects": self.projects, "threads": [{"id": thread, "pendingBackgroundTasks": []} for thread in self.projections]}
+        return {"projects": self.projects, "threads": [shell_thread(thread_id, projection) for thread_id, projection in self.projections.items()]}
 
     async def providers(self):
         FakeClient.provider_calls += 1
@@ -35,8 +55,10 @@ class FakeClient:
             raise self.provider_error
         return [{"instanceId": "claudeAgent", "models": ["test-model"], "ready": True, "displayName": "Claude", "driver": "claudeAgent"}]
 
-    async def projection(self, thread_id):
-        self.calls.append(("projection", thread_id))
+    async def projection(self, thread_id, *, bounded=False):
+        self.calls.append(("bounded" if bounded else "projection", thread_id))
+        if not bounded:
+            raise AssertionError("The full thread projection must not be downloaded.")
         return copy.deepcopy(self.projections[thread_id])
 
     async def rpc(self, name, payload):
@@ -191,9 +213,9 @@ class Operations(unittest.IsolatedAsyncioTestCase):
     async def test_await_budget_includes_a_slow_projection_read(self):
         launch = await self.launch()
         original = FakeClient.projection
-        async def slow(client, thread_id):
+        async def slow(client, thread_id, *, bounded=False):
             await asyncio.sleep(2)
-            return await original(client, thread_id)
+            return await original(client, thread_id, bounded=bounded)
         with patch.object(FakeClient, "projection", slow):
             async with asyncio.timeout(1.4):
                 observed = await self.engine.call("await_thread", {"threadId": launch["threadId"], "timeoutSeconds": 1}, OWNER)
@@ -216,15 +238,40 @@ class Operations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(read["status"], "completed")
         self.assertIsNotNone(read["observedAt"])
 
-    async def test_idle_send_uses_verified_projection_without_optional_shell(self):
+    async def test_queue_send_makes_no_client_read(self):
         launch = await self.launch()
+        reads = []
+
+        async def shell(client):
+            reads.append("shell")
+            return await FakeClient.shell(client)
+
+        async def projection(client, thread_id, *, bounded=False):
+            reads.append("bounded" if bounded else "projection")
+            raise AssertionError("A queue send must not read the thread.")
+
+        with patch.object(FakeClient, "shell", shell), patch.object(FakeClient, "projection", projection):
+            sent = await self.engine.call("send_to_thread", {
+                "threadId": launch["threadId"], "requestKey": "queue-send", "message": "Continue", "mode": "queue"}, OWNER)
+        self.assertEqual(sent["operationState"], "accepted")
+        self.assertEqual(reads, [])
+        dispatch = next(payload for name, payload in FakeClient.calls if name == "orchestration.dispatchCommand")
+        self.assertEqual(dispatch["dispatchMode"], {"type": "queue_after_active"})
+
+    async def test_steer_refuses_when_the_shell_cannot_be_read(self):
+        launch = await self.launch()
+
         async def unavailable(client):
             raise OSError("Synthetic shell outage")
-        with patch.object(FakeClient, "shell", unavailable):
-            sent = await self.engine.call("send_to_thread", {"threadId": launch["threadId"], "requestKey": "idle-send", "message": "Continue"}, OWNER)
-        self.assertEqual(sent["operationState"], "accepted")
-        dispatch = next(payload for name, payload in FakeClient.calls if name == "orchestration.dispatchCommand")
-        self.assertEqual(dispatch["dispatchMode"], {"type": "start_immediately"})
+
+        async def projection(client, thread_id, *, bounded=False):
+            raise AssertionError("Steer must not fall back to a thread snapshot.")
+
+        with patch.object(FakeClient, "shell", unavailable), patch.object(FakeClient, "projection", projection):
+            with self.assertRaisesRegex(ValueError, "mode queue"):
+                await self.engine.call("send_to_thread", {
+                    "threadId": launch["threadId"], "requestKey": "steer-down", "message": "Continue"}, OWNER)
+        self.assertFalse(any(name == "orchestration.dispatchCommand" for name, _ in FakeClient.calls))
 
     async def test_status_can_mix_owned_ids_outside_the_list_window(self):
         launches = [await self.launch(requestKey="request-" + str(number)) for number in range(101)]
@@ -255,7 +302,7 @@ class Operations(unittest.IsolatedAsyncioTestCase):
     async def test_an_unreachable_server_adds_no_providers_call(self):
         launch = await self.launch()
         FakeClient.provider_calls = 0
-        async def down(client, thread_id):
+        async def down(client, thread_id, *, bounded=False):
             raise OSError("down")
         with patch.object(FakeClient, "projection", down):
             observed = await self.engine.call("read_thread", {"threadId": launch["threadId"]}, OWNER)
@@ -300,7 +347,7 @@ class Operations(unittest.IsolatedAsyncioTestCase):
 
     async def test_unavailable_status_has_no_fabricated_observation_time(self):
         launch = await self.launch()
-        async def unavailable(client, thread):
+        async def unavailable(client, thread, *, bounded=False):
             raise OSError("Synthetic outage")
         with patch.object(FakeClient, "projection", unavailable):
             content = await self.engine.call("delegation_status", {"threadIds": [launch["threadId"]], "moment": "update"}, OWNER)

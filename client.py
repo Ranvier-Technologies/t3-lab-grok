@@ -6,13 +6,15 @@ import time
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import asyncio
 import certifi
 import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
+
+from domain import thread_id as valid_thread_id
 
 
 SCOPES = {"orchestration:read", "orchestration:operate"}
@@ -197,9 +199,19 @@ class Client:
     async def shell(self):
         return await self.request("GET", "/api/orchestration/shell")
 
-    async def projection(self, thread_id):
-        thread_id = str(uuid.UUID(thread_id))
-        response = await self.request("GET", "/api/orchestration/threads/" + thread_id)
+    async def projection(self, thread_id, *, bounded=False):
+        """Read one thread.
+
+        ``bounded=False`` is ``GET /api/orchestration/threads/<id>``, the full projection.
+        On a long-lived thread that body is the whole history (thousands of runs).
+        ``bounded=True`` is ``GET /api/orchestration/threads/<id>/bounded``: recent turns
+        plus live and queued runs. Callers that only need existence, project id, or the
+        latest round must pass ``bounded=True``.
+        """
+        thread_id = valid_thread_id(thread_id)
+        # Non-UUID ids carry ':' and '%'; they must be percent-encoded as one path segment, and kept verbatim for the match below.
+        path = "/api/orchestration/threads/" + quote(thread_id, safe="") + ("/bounded" if bounded else "")
+        response = await self.request("GET", path)
         projection = response.get("projection")
         if not isinstance(projection, dict) or projection.get("thread", {}).get("id") != thread_id:
             raise ValueError("T3 did not return the requested thread projection.")

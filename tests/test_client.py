@@ -24,6 +24,7 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
         self.redirect = False
         self.pair_count = 0
         self.auth_status = 200
+        self.thread_projection = None
         parent = self
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -40,6 +41,8 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
                     if parent.redirect:
                         return self.respond(302, {}, {"Location": "/trap"})
                     return self.respond(200, parent.metadata)
+                if parent.thread_projection is not None and self.path.startswith("/api/orchestration/threads/"):
+                    return self.respond(200, {"projection": parent.thread_projection})
                 return self.respond(parent.auth_status, {"projects": [], "threads": []})
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
@@ -116,6 +119,42 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
         self.creds.save(other, {"access_token": "other-synthetic-token", "scope": " ".join(SCOPES), "expires_in": 3600})
         value = {"error": "Bearer " + TOKEN, "nested": ["other-synthetic-token"]}
         self.assertEqual(self.creds.redact(value), {"error": "[redacted]", "nested": ["[redacted]"]})
+
+    async def test_bounded_thread_route_is_not_the_full_snapshot(self):
+        thread = "00000000-0000-4000-8000-000000000000"
+        client = Client(self.target, self.creds)
+        with self.assertRaisesRegex(ValueError, "projection"):
+            await client.projection(thread, bounded=True)
+        self.assertEqual(self.requests[-1][0], "/api/orchestration/threads/" + thread + "/bounded")
+        with self.assertRaisesRegex(ValueError, "projection"):
+            await client.projection(thread)
+        self.assertEqual(self.requests[-1][0], "/api/orchestration/threads/" + thread)
+
+    async def test_thread_ids_are_one_encoded_path_segment_and_only_uuids_are_lowercased(self):
+        front = "mcp:launch:41facec14f992f5a0260551fa87a6289649bb15ce7d4fd25d1ddc164cbf5d5ef"
+        builder = "thread:delegated-task:command%3Amcp%3A00000000-0000-4000-8000-000000000000%3Adelegate-task%3Aship-it_v1.2"
+        upper = "019F0AAE-1111-4222-8333-444455556666"
+        cases = ((front, front, "mcp%3Alaunch%3A" + front[len("mcp:launch:"):]),
+                 (builder, builder, "thread%3Adelegated-task%3Acommand%253Amcp%253A00000000-0000-4000-8000-000000000000%253Adelegate-task%253Aship-it_v1.2"),
+                 (upper, upper.lower(), upper.lower()))
+        client = Client(self.target, self.creds)
+        prefix = "/api/orchestration/threads/"
+        for thread, expected, wire in cases:
+            self.thread_projection = {"thread": {"id": expected}}
+            result = await client.projection(thread, bounded=True)
+            self.assertEqual(result["thread"]["id"], expected)
+            self.assertEqual(self.requests[-1][0], prefix + wire + "/bounded")
+            self.assertEqual(self.requests[-1][0][len(prefix):].count("/"), 1)
+
+    async def test_thread_id_that_is_not_a_t3_id_never_reaches_the_network(self):
+        client = Client(self.target, self.creds)
+        before = len(self.requests)
+        for bad in ("", "mcp:launch:", "mcp:launch:abc", "mcp:launch:" + "g" * 64, "mcp:launch:" + "a" * 129, "thread:delegated-task:",
+                    "thread:delegated-task:a/b", "thread:delegated-task:a b", "thread:delegated-task:a?x=1", "thread:delegated-task:a\"b",
+                    "thread:delegated-task:" + "a" * 235, "../x", "not-a-thread", "00000000-0000-4000-8000-000000000000\n", 7, None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                await client.projection(bad)
+        self.assertEqual(len(self.requests), before)
 
     def test_origin_rejects_credentials_paths_and_cleartext_remote(self):
         for origin in ("https://user:secret@example.com", "http://remote.test", "https://example.com/path", "https://example.com?token=secret"):

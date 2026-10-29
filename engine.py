@@ -5,7 +5,8 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from client import AuthenticationRequired, Client, Credentials, MutationUnknown, load_targets
-from domain import canonical_moment, row_signature, digest, git_value, message_dispatch_mode, observe, resolve_project
+from domain import (thread_id as valid_thread_id, canonical_moment, digest, dispatch_mode_from_shell, git_value, listed_thread,
+                    observe, resolve_project, row_signature, shell_can_steer)
 from journal import Journal
 
 
@@ -128,7 +129,7 @@ class Engine:
         thread = {}
         pending_runs = True
         try:
-            projection = await client.projection(thread_id)
+            projection = await client.projection(thread_id, bounded=True)
             thread = projection["thread"]
             if thread.get("projectId") != launch["intent"]["projectId"]:
                 raise ValueError("The server thread now belongs to a different project. Its result was not used.")
@@ -153,7 +154,7 @@ class Engine:
             try:
                 shell = await client.shell()
                 project = next((project for project in shell.get("projects", []) if project["id"] == launch["intent"]["projectId"]), project)
-                summary = next((entry for entry in shell.get("threads", []) if entry["id"] == thread_id), {})
+                summary = listed_thread(shell, thread_id) or {}
                 if summary.get("pendingBackgroundTasks") and data["status"] == "completed":
                     data.update(status="background", settled=False, lastAssistantMessage=None)
                 if data["status"] == "failed" and summary.get("lastError"):
@@ -175,7 +176,7 @@ class Engine:
         data.update(title=launch["intent"]["title"], provider=selection["instanceId"], driver=self.drivers.get(key), model=selection["model"],
                     project=Path(project["workspaceRoot"]).name or project["title"], place=place_label(checkout, project["workspaceRoot"], principal),
                     environment=target.environment_id, webOrigin=target.web_origin, target=target.id, checkout=checkout,
-                    runtimeMode=thread.get("runtimeMode", launch["intent"]["runtimeMode"]))
+                    runtimeMode=thread.get("runtimeMode", launch["intent"]["runtimeMode"]), attached=launch["kind"] == "attach")
         return self.credentials.redact(data)
 
     async def add_project(self, arguments):
@@ -226,23 +227,88 @@ class Engine:
                 pass
         return result
 
+    async def thread_listing(self, client, thread_id):
+        """Shell row for this thread, or None when the shell cannot be read or does not list it.
+
+        An authentication failure propagates. Any other shell failure is an absence.
+        """
+        try:
+            return listed_thread(await client.shell(), thread_id)
+        except AuthenticationRequired:
+            raise
+        except (ValueError, OSError, TimeoutError):
+            return None
+
+    async def thread_record(self, client, thread_id):
+        """Thread fields for attach. The shell row is enough when it carries a project id."""
+        summary = await self.thread_listing(client, thread_id)
+        if summary is not None and summary.get("projectId"):
+            return summary
+        projection = await client.projection(thread_id, bounded=True)
+        return projection.get("thread") or {}
+
+    async def attach(self, journal, arguments):
+        """Record an existing T3 thread in this chat's journal so send/read/await/status work on it.
+
+        The thread must exist on the target before anything is written. Existence, project, and title come from the
+        shell snapshot; a thread the active shell does not list is confirmed with the bounded snapshot. The full
+        projection is never downloaded. Nothing is sent to T3 and no message content is ever inspected."""
+        key, thread_id = arguments["requestKey"], arguments["threadId"]
+        previous = journal.find(key)
+        if previous:
+            if previous["kind"] != "attach" or {name: value for name, value in (previous["request"] or {}).items() if not name.startswith("_")} != arguments:
+                raise ValueError("This requestKey records different arguments. Recover the original or use a new key for a new operation; nothing was recorded.")
+            return self.attached(previous, already=False)
+        existing = journal.origin(thread_id)
+        if existing:
+            return self.attached(existing, already=True)
+        target = self.target(arguments["target"])
+        client = Client(target, self.credentials)
+        try:
+            thread = await self.thread_record(client, thread_id)
+        except (ValueError, OSError, TimeoutError):
+            raise ValueError("That thread was not found on this target (or the target could not be read). Nothing was recorded.") from None
+        if thread.get("id") != thread_id or not thread.get("projectId"):
+            raise ValueError("T3 did not return that thread with a project. Nothing was recorded.")
+        intent = {"projectId": thread["projectId"], "title": thread.get("title") or "Attached thread",
+                  "modelSelection": thread.get("modelSelection") or {"instanceId": "unknown", "model": "unknown"},
+                  "runtimeMode": thread.get("runtimeMode"), "workspaceStrategy": {"type": "attached"}}
+        operation = journal.prepare(key, "attach", target.id, target.environment_id, intent, thread_id, request=arguments)
+        return self.attached(operation, already=False)
+
+    @staticmethod
+    def attached(operation, already):
+        return {"threadId": operation["thread_id"], "requestKey": operation["request_key"], "target": operation["target"],
+                "environmentId": operation["environment"], "projectId": operation["intent"].get("projectId"),
+                "attached": operation["kind"] == "attach", "alreadyInJournal": already, "operationState": operation["state"],
+                "instruction": "This thread is already in this chat's journal; use it as is." if already else
+                    "Attached. send_to_thread defaults to mode queue on this thread; pass mode steer explicitly to redirect running work."}
+
     async def call(self, name, arguments, owner):
         if name == "list_targets":
             return {"targets": [{"id": target.id, "label": target.label, "origin": target.origin, "environmentId": target.environment_id,
                     "kind": target.kind, "connection": "configured" if self.credentials.file(target.environment_id).exists() else "needs_pairing"}
                     for target in load_targets(self.config_root)]}
+        arguments = dict(arguments)
+        if "threadId" in arguments:
+            arguments["threadId"] = valid_thread_id(arguments["threadId"])
+        if "threadIds" in arguments:
+            arguments["threadIds"] = list(dict.fromkeys(valid_thread_id(item) for item in arguments["threadIds"]))
         journal = Journal(self.state_root, owner)
         if name == "list_providers":
             client = Client(self.target(arguments.get("target")), self.credentials)
             return {"providers": await client.providers()}
         if name == "list_threads":
-            return {"threads": [{"threadId": row["thread_id"], "requestKey": row["request_key"], "target": row["target"], "operationState": row["state"]} for row in journal.threads()]}
+            return {"threads": [{"threadId": row["thread_id"], "requestKey": row["request_key"], "target": row["target"], "operationState": row["state"],
+                                 "attached": row["attached"]} for row in journal.threads()]}
         if name == "list_projects":
             target = self.target(arguments.get("target"))
             shell = await Client(target, self.credentials).shell()
             return {"target": target.id, "projects": [self.project_row(project, target) for project in shell.get("projects", [])]}
         if name == "add_project":
             return await self.add_project(arguments)
+        if name == "attach_thread":
+            return await self.attach(journal, arguments)
         if name in {"spawn_thread", "send_to_thread"}:
             key = arguments["requestKey"]
             previous = journal.find(key)
@@ -291,13 +357,24 @@ class Engine:
             operation = journal.latest(arguments["threadId"])
             target = self.target(operation["target"], operation["environment"])
             client = Client(target, self.credentials)
-            projection = await client.projection(arguments["threadId"])
-            if projection["thread"].get("projectId") != journal.launch(arguments["threadId"])["intent"]["projectId"]:
-                raise ValueError("The thread now belongs to a different project. No message was sent.")
-            dispatch = message_dispatch_mode(arguments.get("mode", "steer"), projection)
+            origin = journal.launch(arguments["threadId"])
+            # Attached threads belong to someone else's work: queue behind it unless the caller explicitly steers.
+            mode = arguments.get("mode") or ("queue" if origin["kind"] == "attach" else "steer")
+            if mode == "queue":
+                # The journal already recorded projectId at spawn or attach. Queue does not read the thread.
+                dispatch = {"type": "queue_after_active"}
+            elif mode == "steer":
+                summary = await self.thread_listing(client, arguments["threadId"])
+                if not shell_can_steer(summary):
+                    raise ValueError("This thread cannot be steered because its shell activity could not be read. Pass mode queue to send without a read; no message was sent.")
+                if summary.get("projectId") != origin["intent"].get("projectId"):
+                    raise ValueError("The thread now belongs to a different project. No message was sent.")
+                dispatch = dispatch_mode_from_shell(mode, summary)
+            else:
+                raise ValueError("mode must be steer or queue. No message was sent.")
             intent = {"text": arguments["message"], "attachments": [], "createdBy": "user", "creationSource": "mcp", "dispatchMode": dispatch}
             metadata = getattr(client, "metadata", None) or {}
-            if arguments.get("mode", "steer") == "steer" and metadata.get("capabilities", {}).get("serverResolvedCommandContext") is True:
+            if mode == "steer" and metadata.get("capabilities", {}).get("serverResolvedCommandContext") is True:
                 intent["deliveryIntent"] = "steer"
             followup = journal.prepare(arguments["requestKey"], "send", operation["target"], operation["environment"], intent, arguments["threadId"], request=arguments)
             return await self.submit(journal, followup)

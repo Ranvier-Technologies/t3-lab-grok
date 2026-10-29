@@ -9,14 +9,15 @@ from mcp.server import Server
 from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.stdio import stdio_server
 
-from domain import MOMENT_ALIASES, MOMENTS, PHASES, canonical_moment, delegation_card, resolve_owner
+from domain import MOMENT_ALIASES, MOMENTS, PHASES, THREAD_ID_MAX, THREAD_ID_PATTERN, canonical_moment, delegation_card, resolve_owner
 from engine import Engine
 
 
 TEXT = {"type": "string", "minLength": 1}
 KEY = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
        "description": "Stable key for this exact logical operation in this chat. Keep it and all arguments unchanged when recovering. Use a new key for a new task or round."}
-THREAD = {"type": "string", "pattern": "^[A-Fa-f0-9-]{36}$"}
+THREAD = {"type": "string", "maxLength": THREAD_ID_MAX, "pattern": THREAD_ID_PATTERN,
+          "description": "T3 thread id: a UUID, `mcp:launch:<hex>`, or `thread:delegated-task:<id>` (letters, digits, % . _ : -). Use it exactly as T3 stores it."}
 OWNER = {"type": "string", "pattern": "^[A-Fa-f0-9-]{36}$",
          "description": "Optional chat-owner UUID when the host does not supply _meta.threadId (Grok Bot / Cursor Agent). Prefer the T3_LAB_OWNER environment variable (Cursor Plugin variable ${T3_LAB_OWNER})."}
 TARGET = {"type": "string", "description": "Target id from list_targets (its `id`, e.g. mac), not an environment UUID or a provider. Unknown destinations never fall back."}
@@ -37,9 +38,11 @@ SCHEMAS = {
                       "prompt": {"type": "string", "minLength": 1, "maxLength": 100000}, "title": {"type": "string", "maxLength": 200}, "modelSelection": MODEL,
                       "runtimeMode": {"enum": ["approval-required", "auto-accept-edits", "auto", "full-access"], "default": "full-access",
                                       "description": "Defaults to full-access for new threads, regardless of the saved target default. Pass another mode explicitly to restrict permissions."}, "owner": OWNER}, ["requestKey", "workspace", "prompt", "modelSelection"]),
+    "attach_thread": ({"target": TARGET, "threadId": {**THREAD, "description": "Id of an existing T3 thread on that target."}, "requestKey": KEY, "owner": OWNER},
+                      ["target", "threadId", "requestKey"]),
     "send_to_thread": ({"threadId": THREAD, "requestKey": KEY, "message": {"type": "string", "minLength": 1, "maxLength": 100000},
-                        "mode": {"enum": ["steer", "queue"], "default": "steer",
-                                 "description": "steer (default) targets running work or starts a new turn when idle. queue explicitly waits behind active work or starts when idle. Steering may interrupt/restart depending on provider. Neither mode answers approvals."},
+                        "mode": {"enum": ["steer", "queue"],
+                                 "description": "Default: steer for threads this chat launched, queue for attached threads. steer targets running work or starts a new turn when idle. queue waits behind active work or starts when idle. Steering may interrupt/restart depending on provider. Neither mode answers approvals."},
                         "owner": OWNER}, ["threadId", "requestKey", "message"]),
     "read_thread": ({"threadId": THREAD, "maxChars": {"type": "integer", "minimum": 100, "maximum": 20000}, "offset": {"type": "integer", "minimum": 0, "description": "Character offset into the reply, to page past maxChars (default 0 = head)."}, "owner": OWNER}, ["threadId"]),
     "await_thread": ({"threadId": THREAD, "maxChars": {"type": "integer", "minimum": 100, "maximum": 20000}, "offset": {"type": "integer", "minimum": 0, "description": "Character offset into the reply, to page past maxChars (default 0 = head)."}, 
@@ -61,8 +64,9 @@ DESCRIPTIONS = {
     "add_project": "Register an existing folder on the target machine as a T3 project (projects.mutate project.create; the folder is never created). Idempotent: an already-registered root returns that project with created=false, and a retry with the same requestKey resends the same command. Returns the project.",
     "list_threads": "List only operations this parent chat owns, including pending/unconfirmed requests. Recover by recorded requestKey, not by title/date or another chat's history.",
     "spawn_thread": "Launch one ordinary T3 thread on the selected official environment. It belongs to this parent chat's local journal, not a fabricated T3 parent. Choose the project with projectId or projectTitle (see list_projects). Otherwise a local checkout's Git project, the default set by setup.py bind, or T3's scratch \"No project\" is used; the response names the resolved project (resolvedBy) and warns on a fallback. The response also carries the handoff digest to paste. Pass the actual local checkout for local targets; remote targets run in the project root with workspace shared. runtimeMode defaults to full-access; pass a restricted mode explicitly to override. shared sees uncommitted work; worktree starts at the current local HEAD commit. requestKey and exact payload persist before sending, so recovery uses the same command/thread/message IDs. An unconfirmed outcome is unknown, not failure; do not launch a replacement.",
-    "send_to_thread": "Send to an owned thread. mode steer (default) steers running work or starts a turn when idle. mode queue explicitly schedules behind active work or starts when idle. Steering may interrupt/restart depending on provider; unsupported steering is not silently queued. Questions/approvals remain in T3. A queued or held message is not completed. Use a new stable requestKey per message; recover unknown outcomes with identical arguments and key. Acceptance does not prove provider consumption or completion.",
-    "read_thread": "Read the latest round of a thread this chat owns, with current state and response. Long replies return the head with truncated and totalChars; page with offset. No previous-round reply is returned for an unconfirmed send. Not found/unreadable data is unknown; never switch environments to resolve it.",
+    "attach_thread": "Attach an existing T3 thread (one this chat did not launch) to this chat's journal so send_to_thread, read_thread, await_thread and delegation_status work on it. The thread must exist on the target (checked from the shell snapshot, or the bounded snapshot when the shell does not list it); if it does not, nothing is recorded. Nothing is sent to T3. Attaching a thread already in this journal returns the existing record; a retry with the same requestKey and arguments is idempotent, and the same requestKey with different arguments is refused. On an attached thread send_to_thread defaults to mode queue; pass mode steer explicitly to redirect running work. read/await return the thread's latest round until this chat sends its own message.",
+    "send_to_thread": "Send to an owned or attached thread. Default mode: steer for threads this chat launched, queue for attached threads. mode queue schedules behind active work or starts when idle, and makes no T3 read: it uses the project id already stored in the journal. mode steer reads only the shell row's active run, status, and pending request; if those are missing or the shell cannot be read, steer fails and tells you to pass mode queue. It does not download the thread or switch to queue. Steer still refuses a shell project that differs from the journal. Steering may interrupt/restart depending on provider; unsupported steering is not silently queued. Questions/approvals remain in T3. A queued or held message is not completed. Use a new stable requestKey per message; recover unknown outcomes with identical arguments and key. Acceptance does not prove provider consumption or completion.",
+    "read_thread": "Read the latest round of a thread this chat owns, with current state and response. The read uses a bounded snapshot of recent activity, not the thread's full history. Long replies return the head with truncated and totalChars; page with offset. No previous-round reply is returned for an unconfirmed send. Not found/unreadable data is unknown; never switch environments to resolve it.",
     "await_thread": "Wait at most 45 seconds for the owned thread to settle or need the user. Timeout does not cancel or fail it. Await again on the same ID; background children mean work remains. No automatic idle-chat wake is promised.",
     "delegation_status": "Read only this delegation's owned IDs (any mix of targets) and return a compact Markdown digest, one section per environment. Paste digest verbatim as normal assistant text, not a code block; write your synthesis separately. handoff after launch, update only for meaningful attention, check-in when asked, wrap-up after synthesis. changed=false means write nothing. Links are server-identity-specific; never build them yourself. The delegation card long-polls this (moment check-in, waitSeconds, since); do not poll it yourself while that card is visible and do not pass waitSeconds from chat.",
     "show_delegation": "Render one delegation card for an owned thread. Call once after spawn_thread with phase handoff. Always surface the tool content (Markdown digest) in the chat as the visible trail — even when an MCP App iframe mounts in the tool-result panel; tell the user to expand show_delegation there (like tldraw). The iframe polls delegation_status and updates in place; do not call this for update. Call again with phase wrap-up only if no card rendered. Do not invent links.",
@@ -86,14 +90,17 @@ def build_server(config_root=None, state_root=None):
     config_root = config_root or os.environ.get("T3_LAB_V2_CONFIG_DIR") or Path.home() / ".config/t3-lab/v2"
     state_root = state_root or os.environ.get("T3_LAB_V2_STATE_DIR") or Path.home() / ".local/state/t3-lab-v2/chats"
     engine = Engine(config_root, state_root)
-    app = Server("t3-lab-grok", version="0.4.4")
+    app = Server("t3-lab-grok", version="0.5.2")
     definitions = {name: {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
                    for name, (properties, required) in SCHEMAS.items()}
 
     def tool_definition(name, schema):
         writing = name in {"spawn_thread", "send_to_thread", "add_project"}
-        payload = {"name": name, "description": DESCRIPTIONS[name], "inputSchema": schema,
-                   "annotations": {"readOnlyHint": not writing, "destructiveHint": writing, "openWorldHint": writing, "idempotentHint": True}}
+        annotations = {"readOnlyHint": not writing, "destructiveHint": writing, "openWorldHint": writing, "idempotentHint": True}
+        if name == "attach_thread":
+            # Writes only this chat's local journal; it reads T3 but sends nothing to it.
+            annotations = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False, "idempotentHint": True}
+        payload = {"name": name, "description": DESCRIPTIONS[name], "inputSchema": schema, "annotations": annotations}
         if name == "show_delegation":
             payload["_meta"] = {
                 "ui": {"resourceUri": CARD_URI, "visibility": ["model", "app"]},

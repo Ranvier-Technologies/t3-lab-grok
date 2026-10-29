@@ -51,10 +51,12 @@ class Journal:
     def prepare(self, key, kind, target, environment, intent, thread_id=None, request=None):
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", key):
             raise ValueError("requestKey must be a stable 1-128 character key using letters, digits, dots, colons, underscores or hyphens.")
-        if kind not in {"launch", "send"}:
+        if kind not in {"launch", "send", "attach"}:
             raise ValueError("Unsupported operation.")
         if kind == "send":
             self.latest(thread_id)
+        if kind == "attach" and not thread_id:
+            raise ValueError("attach needs the existing thread's id. Nothing was recorded.")
         encoded = json.dumps(intent, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         requested = json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False) if request is not None else None
         signature = hashlib.sha256(json.dumps([kind, target, environment, thread_id, requested or encoded]).encode()).hexdigest()
@@ -71,12 +73,15 @@ class Journal:
             payload.update(commandId=command, threadId=thread)
             if kind == "launch":
                 payload["initialMessage"]["messageId"] = message
-            else:
+            elif kind == "send":
                 payload.update(type="message.dispatch", messageId=message)
+            # An attach row records an existing, already verified thread. Nothing is sent to T3 for it, so it is
+            # accepted on insert; its command/message ids are placeholders that no T3 message ever carries.
+            state = "accepted" if kind == "attach" else "prepared"
             db.execute("""INSERT INTO operations
                 (request_key,kind,target,environment,thread_id,command_id,message_id,signature,request,intent,payload,state,created_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (key, kind, target, environment, thread, command, message,
-                    signature, requested, encoded, json.dumps(payload, ensure_ascii=False), "prepared", time.time()))
+                    signature, requested, encoded, json.dumps(payload, ensure_ascii=False), state, time.time()))
             return self.decode(db.execute("SELECT * FROM operations WHERE request_key=?", (key,)).fetchone())
 
     def mark(self, key, state, receipt=None):
@@ -96,9 +101,16 @@ class Journal:
             return data
 
     def threads(self):
+        """Threads this journal launched or attached, oldest first; attached ones carry attached=True."""
         with self.database() as db:
-            rows = db.execute("SELECT thread_id, MIN(seq) AS first_seq FROM operations WHERE kind='launch' GROUP BY thread_id ORDER BY first_seq DESC LIMIT 100").fetchall()
-        return [self.latest(row["thread_id"]) for row in reversed(rows)]
+            rows = db.execute("SELECT thread_id, MIN(seq) AS first_seq FROM operations WHERE kind IN ('launch','attach') "
+                              "GROUP BY thread_id ORDER BY first_seq DESC LIMIT 100").fetchall()
+        threads = []
+        for row in reversed(rows):
+            data = self.latest(row["thread_id"])
+            data["attached"] = self.launch(row["thread_id"])["kind"] == "attach"
+            threads.append(data)
+        return threads
 
     def get(self, key):
         with self.database() as db:
@@ -110,5 +122,12 @@ class Journal:
             return self.decode(row) if row else None
 
     def launch(self, thread_id):
+        """The row that brought a thread into this journal: its launch, or its attach."""
         with self.database() as db:
-            return self.decode(db.execute("SELECT * FROM operations WHERE thread_id=? AND kind='launch' ORDER BY seq LIMIT 1", (thread_id,)).fetchone())
+            return self.decode(db.execute("SELECT * FROM operations WHERE thread_id=? AND kind IN ('launch','attach') ORDER BY seq LIMIT 1", (thread_id,)).fetchone())
+
+    def origin(self, thread_id):
+        """Like launch(), but None when this journal has no launch or attach row for the thread."""
+        with self.database() as db:
+            row = db.execute("SELECT * FROM operations WHERE thread_id=? AND kind IN ('launch','attach') ORDER BY seq LIMIT 1", (thread_id,)).fetchone()
+            return self.decode(row) if row else None

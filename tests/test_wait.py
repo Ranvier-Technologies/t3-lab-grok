@@ -20,10 +20,10 @@ class SlowClient(FakeClient):
     """FakeClient whose projection read can be made to block without touching the event loop."""
     delay = 0.0
 
-    async def projection(self, thread_id):
+    async def projection(self, thread_id, *, bounded=False):
         if SlowClient.delay:
             await asyncio.sleep(SlowClient.delay)
-        return await super().projection(thread_id)
+        return await super().projection(thread_id, bounded=bounded)
 
 
 def running(projection):

@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.5.2
+
+Thread tools accept the ids T3 gives to threads started over MCP.
+
+- **`threadId` / `threadIds` accept three forms**, in `attach_thread`, `send_to_thread`, `read_thread`, `await_thread`, `delegation_status` and `show_delegation`: a UUID (lowercased, as before), `mcp:launch:` + 16-128 hex characters, or `thread:delegated-task:` + characters from `[A-Za-z0-9%._:-]`. At most 256 characters. Whitespace, slashes, quotes, control characters and anything else are refused before any T3 call or journal write.
+- Only UUIDs are case-normalised; the other ids are kept verbatim (including `%3A` escapes) in the journal, in commands sent to T3, and in results.
+- The thread route percent-encodes the id as a single path segment (`:` and `%` included), so `GET /api/orchestration/threads/<id>/bounded` addresses exactly the stored id.
+- Owner and environment ids are still strict UUIDs.
+
+## 0.5.1
+
+Thread reads scale with recent activity.
+
+- **`attach_thread` no longer downloads the thread.** It uses `GET /api/orchestration/shell` (id, `projectId`, title, model, runtime mode). A thread the active shell does not list is confirmed with `GET /api/orchestration/threads/<id>/bounded`. The full route is not called.
+- **`send_to_thread` with `mode: "queue"` makes no T3 read.** Attached threads still default to queue. The project id already stored on the spawn or attach row is kept, and the command is `queue_after_active`. No shell, no bounded snapshot, no projection, and no live project re-check.
+- **`mode: "steer"` reads only the shell row's `activeRunId`, `activityRunStatus`, and `pendingRuntimeRequest`.** If those fields are missing or the shell cannot be read, steer is refused with an error that suggests queue. It does not fall back to `/bounded` or the full projection, and it does not silently queue. When the shell row's `projectId` differs from the journal, steer is still refused.
+- **`read_thread`, `await_thread`, and `delegation_status` use `GET /api/orchestration/threads/<id>/bounded`.** That snapshot keeps the latest turns plus live and queued runs, and these tools still return the latest round. The full route `GET /api/orchestration/threads/<id>` is not called.
+- `docs/messaging.md` cites the upstream shell and bounded-snapshot routes.
+
+## 0.5.0
+
+Attach existing threads.
+
+- **New tool `attach_thread(target, threadId, requestKey)`.** Adds a thread this chat did not launch to its journal. The thread is checked through its projection on that target first; if it is missing, the call fails before anything is written. The `attach` row records the thread's project. Nothing is sent to T3.
+- Idempotent: the same `requestKey` and arguments return the same record; a thread already in the journal (launched or attached) returns the existing record with `alreadyInJournal: true`; the same `requestKey` with different arguments is refused.
+- **`send_to_thread` defaults to `mode: "queue"` on attached threads.** Launched threads keep `steer` as the default. Explicit `mode: "steer"` works on attached threads. The plugin never reads message content to pick a mode; callers decide (documented pattern: steer for a blocking finding, queue for everything else).
+- `read_thread` / `await_thread` on an attached thread with no message of this chat yet return the thread's latest round (highest-ordinal run), with the usual `offset` paging; after a send they follow this chat's own message, so several chats attached to one thread each see their own run.
+- `list_threads` and read results carry `attached`. The project-mismatch check applies to attached threads too.
+- No new RPC methods; `docs/messaging.md`, the t3-delegate skill and README updated.
+
 ## 0.4.4
 
 Docs: drop Codex as a claimed host.

@@ -22,7 +22,7 @@ Status: prepared for public/community use; **not published yet** to the Cursor M
 
 ## Prerequisites
 
-- **T3 Code Nightly with orchestration protocol 2.** Tested with `v0.0.46-nightly.20261004` and later (verified against `20261004.2648` and `20261009.2873`). The plugin needs `/.well-known/t3/environment` reporting `orchestrationProtocolVersion: 2`, the `/oauth/token` environment-bootstrap token exchange, `/api/orchestration/shell`, `/api/orchestration/threads/<id>`, `/api/auth/websocket-ticket`, and the `/ws?orchestrationProtocol=2` socket. Servers that report protocol 1 are refused before any pairing or operation is sent.
+- **T3 Code Nightly with orchestration protocol 2.** Tested with `v0.0.46-nightly.20261004` and later (verified against `20261004.2648` and `20261009.2873`). The plugin needs `/.well-known/t3/environment` reporting `orchestrationProtocolVersion: 2`, the `/oauth/token` environment-bootstrap token exchange, `/api/orchestration/shell`, `/api/orchestration/threads/<id>/bounded`, `/api/auth/websocket-ticket`, and the `/ws?orchestrationProtocol=2` socket. Attach uses the shell (or `/bounded` when the shell does not list the thread). A queue send does not read T3. Steer reads only the shell row's activity fields and fails, suggesting queue, when those are missing. Reads of the latest round use `/bounded`. The full snapshot `GET /api/orchestration/threads/<id>` is not requested. Servers that report protocol 1 are refused before any pairing or operation is sent.
 - **Python ≥ 3.12** and **[uv](https://github.com/astral-sh/uv)** on `PATH`.
 - A host that loads a local Cursor Plugin or a stdio MCP server (Cursor, Grok Bot, …).
 - A way for that host to reach Nightly: `http://127.0.0.1:<port>` on the same machine, or an **HTTPS** origin elsewhere (Tailscale HTTPS, a reverse proxy, or a tunnel). Plain `http://` is refused off loopback.
@@ -119,7 +119,7 @@ For Nightly on the same machine use `--kind local` with a loopback origin (`http
 
 Files under `~/.config/t3-lab/v2` (override with `T3_LAB_V2_CONFIG_DIR`; `scripts/doctor-targets.py` honors it too): `targets.json`, `owner`, and `credentials/<environment>.json`, all mode 600 in mode-700 directories. Credentials are refused if the file is readable by others, or if its directory is writable by others. Stored credentials last about 30 days; re-pair on expiry. The journal lives in `~/.local/state/t3-lab-v2/chats` (`T3_LAB_V2_STATE_DIR`).
 
-## Tools (11)
+## Tools (12)
 
 | Tool | Does |
 |---|---|
@@ -127,12 +127,15 @@ Files under `~/.config/t3-lab/v2` (override with `T3_LAB_V2_CONFIG_DIR`; `script
 | `list_providers` | Live providers and models of a target. |
 | `list_projects` | Every project in the target's environment: id, title, workspaceRoot, default flag. |
 | `add_project` | Register an existing folder on the target as a T3 project (idempotent; returns the existing project if the root is already registered). |
-| `list_threads` | Operations this chat owns. |
+| `list_threads` | Operations this chat owns; attached threads carry `attached: true`. |
 | `spawn_thread` | Launch a thread in any project (`projectId` or `projectTitle`); returns the resolved project and the handoff digest. |
-| `send_to_thread` | Message an owned thread: `mode` `steer` (default) or `queue`. |
-| `read_thread` / `await_thread` | Current state and reply (head first; `truncated`, `totalChars`, page with `offset`). |
+| `attach_thread` | Add an existing T3 thread (one this chat did not launch) to this chat's journal, after the shell snapshot (or the bounded snapshot, when the shell does not list it) shows it exists on the target. Nothing is sent to T3. |
+| `send_to_thread` | Message an owned or attached thread: `mode` `steer` or `queue` (default `steer` for launched threads, `queue` for attached ones). |
+| `read_thread` / `await_thread` | Latest round and current state, from a bounded snapshot of recent activity (head first; `truncated`, `totalChars`, page with `offset`). |
 | `delegation_status` | Markdown digest for owned threads, across targets (one section per environment). |
 | `show_delegation` | MCP Apps card plus digest. |
+
+Every tool that takes `threadId` accepts the id exactly as T3 stores it: a UUID (lowercased), `mcp:launch:<16-128 hex>` (threads launched over MCP), or `thread:delegated-task:<chars from A-Z a-z 0-9 % . _ : ->` (delegated tasks; keep the `%` escapes). At most 256 characters; other ids are refused before any T3 call.
 
 Project choice for `spawn_thread`: `projectId` or `projectTitle` (case-insensitive) first; otherwise, for a local target, the project matching the checkout's Git repository; otherwise the default set with `setup.py bind --project-id`; otherwise T3's scratch **No project** (each thread gets its own folder). The response carries `project: {id, title, resolvedBy}` (`id` is null for scratch; `resolvedBy` is `projectId`, `projectTitle`, `git`, `default` or `scratch`), a `warning` when it fell back to a default or scratch, and `digest`: the same handoff Markdown `delegation_status` would return, ready to paste.
 
@@ -146,11 +149,13 @@ Project choice for `spawn_thread`: `projectId` or `projectTitle` (case-insensiti
 
 | Mode | Idle thread | Running thread |
 |---|---|---|
-| `steer` (default) | Starts a new turn | Steers the current work |
-| `queue` (explicit) | Starts a new turn | Waits until the current turn finishes |
+| `steer` (default for launched threads) | Starts a new turn | Steers the current work |
+| `queue` (default for attached threads) | Starts a new turn | Waits until the current turn finishes |
 
 - The old `continue` mode is gone; sending to an idle thread covers it.
 - Steering depends on the provider integration: T3 picks native steering or interrupt-and-restart. If it cannot steer, the send fails with an error; it is never silently queued.
+- `queue` does not read the thread. It sends `queue_after_active` using the project id already stored in the journal.
+- `steer` reads only the shell row's `activeRunId`, `activityRunStatus`, and `pendingRuntimeRequest`. If those are missing or the shell cannot be read, the send fails and names queue; it does not download the thread or switch mode. Steer still refuses when that row's project differs from the journal.
 - Steer is refused while the turn is still preparing or an approval/question is pending. Resolve those in T3 first.
 - On servers advertising `serverResolvedCommandContext`, steer also sends `deliveryIntent: "steer"` so T3 resolves the active run under its dispatch lock.
 - Results carry `messageId`. `accepted` means T3 stored it, not that the provider consumed it. `read_thread` reports `queued`, `queuePosition`, `queueHeld`, and `queuedMessages`; a held queue is resumed in T3.

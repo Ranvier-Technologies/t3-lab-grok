@@ -9,6 +9,23 @@ from pathlib import Path
 from urllib.parse import quote
 
 
+# T3 thread ids are UUIDs, or plain strings when a thread was launched over MCP (`mcp:launch:<hex>`) or delegated
+# (`thread:delegated-task:<escaped command id>`). Only UUIDs are case-normalised; the other forms are kept verbatim.
+THREAD_ID_MAX = 256
+THREAD_ID_PATTERN = (r"^(?:[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}"
+                     r"|mcp:launch:[A-Fa-f0-9]{16,128}"
+                     r"|thread:delegated-task:[A-Za-z0-9%._:-]+)$")
+_UUID = re.compile(r"[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}\Z")
+_THREAD_ID = re.compile(THREAD_ID_PATTERN.replace("$", r"\Z"))
+
+
+def thread_id(value):
+    """Return a valid T3 thread id: a UUID lowercased, any other accepted form unchanged. Anything else raises ValueError."""
+    if not isinstance(value, str) or len(value) > THREAD_ID_MAX or not _THREAD_ID.match(value):
+        raise ValueError("threadId must be a T3 thread id: a UUID, mcp:launch:<hex>, or thread:delegated-task:<id> (letters, digits, % . _ : -; at most 256 characters).")
+    return value.lower() if _UUID.match(value) else value
+
+
 TERMINAL = {"completed", "failed", "cancelled", "interrupted", "rolled_back"}
 ACTIVE = {"pending", "queued", "preparing", "starting", "running", "waiting"}
 LABELS = {"queued": "Queued", "starting": "Starting", "running": "Working", "background": "Turn done, still working",
@@ -93,10 +110,60 @@ def message_dispatch_mode(mode, projection):
     return {"type": "steer_active", "targetRunId": run["id"]}
 
 
+def listed_thread(shell, thread_id):
+    """The shell row for one thread, from the active list or the archived list."""
+    if not isinstance(shell, dict):
+        return None
+    for key in ("threads", "archivedThreads"):
+        for entry in shell.get(key) or []:
+            if isinstance(entry, dict) and entry.get("id") == thread_id:
+                return entry
+    return None
+
+
+def shell_can_steer(summary):
+    """True when a shell row publishes the activity fields steer reads.
+
+    ``activityRunStatus``, ``activeRunId``, and ``pendingRuntimeRequest`` may be
+    null (idle, or nothing pending). A missing key is not treated as idle.
+    """
+    if not isinstance(summary, dict):
+        return False
+    return all(key in summary for key in ("activityRunStatus", "activeRunId", "pendingRuntimeRequest"))
+
+
+def shell_dispatch_projection(summary):
+    """The run fields ``message_dispatch_mode`` reads, copied from a shell row.
+
+    ``activityRunStatus`` is the newest preparing, starting, running, or waiting
+    run. ``activeRunId`` is that run when it can be steered (not while waiting).
+    ``pendingRuntimeRequest`` is the thread's newest pending request.
+    """
+    status = summary.get("activityRunStatus")
+    run_id = summary.get("activeRunId")
+    if status not in {"preparing", "starting", "running", "waiting"}:
+        return {"runs": [], "nodes": [], "runtimeRequests": []}
+    if not run_id:
+        return {"runs": [{"id": "unidentified", "ordinal": 1, "status": status}], "nodes": [], "runtimeRequests": []}
+    nodes, requests = [], []
+    pending = summary.get("pendingRuntimeRequest")
+    if isinstance(pending, dict):
+        nodes = [{"id": "shell-pending", "runId": run_id}]
+        requests = [{"nodeId": "shell-pending", "status": "pending", "kind": pending.get("kind")}]
+    return {"runs": [{"id": run_id, "ordinal": 1, "status": status}], "nodes": nodes, "runtimeRequests": requests}
+
+
+def dispatch_mode_from_shell(mode, summary):
+    if mode == "steer" and summary.get("activityRunStatus") == "running" and not summary.get("activeRunId"):
+        raise ValueError("The active turn is not ready for steering. Wait or explicitly use mode queue; no message was sent.")
+    return message_dispatch_mode(mode, shell_dispatch_projection(summary))
+
+
 def observe(operation, projection):
     data = {"threadId": operation["thread_id"], "status": "unknown", "settled": False,
             "lastAssistantMessage": None, "latestAssistantText": None, "lastError": None, "round": operation.get("round", 1),
-            "operationState": operation["state"], "runId": None, "messageId": operation["message_id"], "deliveryConfirmed": False}
+            "operationState": operation["state"], "runId": None, "deliveryConfirmed": False,
+            "messageId": None if operation.get("kind") == "attach" else operation["message_id"]}
     if projection.get("thread", {}).get("id") != operation["thread_id"]:
         raise ValueError("The server returned a different thread; its result was not used.")
     runs = projection.get("runs", [])
@@ -105,6 +172,10 @@ def observe(operation, projection):
     run = next((run for run in runs if run.get("userMessageId") == operation["message_id"]), None)
     if message is not None:
         run = next((run for run in runs if run["id"] == message.get("runId")), run)
+    if run is None and message is None and operation.get("kind") == "attach" and runs:
+        # An attach row has no message of its own: report the thread's latest round (highest ordinal run).
+        run = max(runs, key=lambda candidate: candidate.get("ordinal", 0))
+        data["messageId"] = run.get("userMessageId")
     if run is None:
         return data
     dispatch = (operation.get("intent") or {}).get("dispatchMode", {}).get("type")
