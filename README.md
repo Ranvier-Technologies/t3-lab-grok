@@ -119,7 +119,7 @@ For Nightly on the same machine use `--kind local` with a loopback origin (`http
 
 Files under `~/.config/t3-lab/v2` (override with `T3_LAB_V2_CONFIG_DIR`; `scripts/doctor-targets.py` honors it too): `targets.json`, `owner`, and `credentials/<environment>.json`, all mode 600 in mode-700 directories. Credentials are refused if the file is readable by others, or if its directory is writable by others. Stored credentials last about 30 days; re-pair on expiry. The journal lives in `~/.local/state/t3-lab-v2/chats` (`T3_LAB_V2_STATE_DIR`).
 
-## Tools (12)
+## Tools (14)
 
 | Tool | Does |
 |---|---|
@@ -131,18 +131,20 @@ Files under `~/.config/t3-lab/v2` (override with `T3_LAB_V2_CONFIG_DIR`; `script
 | `spawn_thread` | Launch a thread in any project (`projectId` or `projectTitle`); returns the resolved project and the handoff digest. |
 | `attach_thread` | Add an existing T3 thread (one this chat did not launch) to this chat's journal, after the shell snapshot (or the bounded snapshot, when the shell does not list it) shows it exists on the target. Nothing is sent to T3. |
 | `send_to_thread` | Message an owned or attached thread: `mode` `steer` or `queue` (default `steer` for launched threads, `queue` for attached ones). |
-| `read_thread` / `await_thread` | Latest round and current state, from a bounded snapshot of recent activity (head first; `truncated`, `totalChars`, page with `offset`). |
-| `delegation_status` | Markdown digest for owned threads, across targets (one section per environment). |
-| `show_delegation` | MCP Apps card plus digest. |
+| `answer_request` | Answer a pending `user_input` or approval. Approvals need `user_approved: true`; `decline_redirect` declines and sends the follow-up. Idempotent; already-resolved in T3 is not an error. |
+| `read_thread` / `await_thread` | Latest round and current state, from a bounded snapshot of recent activity (head first; `truncated`, `totalChars`, page with `offset`). Waiting rows include `ask` (kind, text, options, openedAt, requestId). Linked PRs appear as `prs` when the snapshot already has them. |
+| `delegation_status` | Markdown digest for owned threads, across targets (one section per environment). Waiting rows show the pending question or approval (kind, prompt, options, opened-at) in both the digest and each row's `ask`, and point at `answer_request`. |
+| `show_delegation` | MCP Apps card plus digest. The card paints the pending `ask` when T3 is waiting and notes that `answer_request` can resolve it. |
+| `thread_prs` | On-demand linked PR status for journaled threads (state, checks, review). Pull only; does not watch. |
 
-Every tool that takes `threadId` accepts the id exactly as T3 stores it: a UUID (lowercased), `mcp:launch:<16-128 hex>` (threads launched over MCP), or `thread:delegated-task:<chars from A-Z a-z 0-9 % . _ : ->` (delegated tasks; keep the `%` escapes). At most 256 characters; other ids are refused before any T3 call.
+Every tool that takes `threadId` or `threadIds` (`thread_prs` included) accepts the id exactly as T3 stores it: a UUID (lowercased), `mcp:launch:<16-128 hex>` (threads launched over MCP), or `thread:delegated-task:<chars from A-Z a-z 0-9 % . _ : ->` (delegated tasks; keep the `%` escapes). At most 256 characters; other ids are refused before any T3 call.
 
 Project choice for `spawn_thread`: `projectId` or `projectTitle` (case-insensitive) first; otherwise, for a local target, the project matching the checkout's Git repository; otherwise the default set with `setup.py bind --project-id`; otherwise T3's scratch **No project** (each thread gets its own folder). The response carries `project: {id, title, resolvedBy}` (`id` is null for scratch; `resolvedBy` is `projectId`, `projectTitle`, `git`, `default` or `scratch`), a `warning` when it fell back to a default or scratch, and `digest`: the same handoff Markdown `delegation_status` would return, ready to paste.
 
 ## Runtime mode and remote targets
 
 - New `spawn_thread` calls default to `runtimeMode: "full-access"`, regardless of the target's saved `runtime_mode`. Pass `approval-required`, `auto-accept-edits`, or `auto` explicitly to restrict a launch. Existing threads and target config are not changed.
-- With `approval-required`, approvals and questions are answered in the T3 app; the plugin cannot approve.
+- With `approval-required`, approvals and questions can be answered with `answer_request` (approvals need `user_approved: true` after the user's yes). They can still be resolved in the T3 app; that returns `already_resolved`.
 - **Remote targets are shared-only:** they run in the chosen project's root with `workspace: "shared"`. A local checkout or a `worktree` request is refused for remote targets. Exception in practice: T3's scratch project (title **No project**, root `~/.t3/scratch`) gives every thread its own dated subfolder under that root; `read_thread` reports it as `scratch folder …`, not a git worktree (the text digest shows only project and target names). Project ids prefixed `mcp:` are projects created by an MCP client; they work like any other.
 
 ## Messaging (`send_to_thread`)
@@ -156,7 +158,7 @@ Project choice for `spawn_thread`: `projectId` or `projectTitle` (case-insensiti
 - Steering depends on the provider integration: T3 picks native steering or interrupt-and-restart. If it cannot steer, the send fails with an error; it is never silently queued.
 - `queue` does not read the thread. It sends `queue_after_active` using the project id already stored in the journal.
 - `steer` reads only the shell row's `activeRunId`, `activityRunStatus`, and `pendingRuntimeRequest`. If those are missing or the shell cannot be read, the send fails and names queue; it does not download the thread or switch mode. Steer still refuses when that row's project differs from the journal.
-- Steer is refused while the turn is still preparing or an approval/question is pending. Resolve those in T3 first.
+- Steer is refused while the turn is still preparing or an approval/question is pending. Use `answer_request` for the pending request.
 - On servers advertising `serverResolvedCommandContext`, steer also sends `deliveryIntent: "steer"` so T3 resolves the active run under its dispatch lock.
 - Results carry `messageId`. `accepted` means T3 stored it, not that the provider consumed it. `read_thread` reports `queued`, `queuePosition`, `queueHeld`, and `queuedMessages`; a held queue is resumed in T3.
 - One `requestKey` per message; retry an uncertain send with the identical key, mode, and message.
@@ -173,6 +175,33 @@ python3 scripts/doctor-targets.py --require-remote remote-dev
 ```
 
 Transport-agnostic: DNS + TCP to each target origin (VPN, LAN, or tunnel all look the same once the hostname resolves). Loopback origins are **this host**, not another machine.
+
+## Host listener (proactive notifications)
+
+A parent chat that is paused cannot hold a long-lived T3 subscription. Run `listen.py` **on the T3 host** (macOS or Linux, next to Nightly). It subscribes locally to `orchestration.subscribeShell`, keeps only threads in this plugin's delegation journals (or `--tag`, matched against T3 `creationSource`; use `mcp` for plugin launches), and POSTs `request.opened` (with options), `request.resolved`, and `thread.finished` to a Grok Bot routine webhook. Each payload has a stable `event_id` for dedupe, phone-ready `summary` text, and a `t3code://` `deep_link`. Network errors and 5xx are retried with backoff; 4xx is dropped. A `request.opened` event is the cue to call `answer_request` (same `threadId` and `requestId`; options are in the payload).
+
+This is not T3 Tots' `t3listen`: that watches every thread. This one does not run on the bot box.
+
+Config names (env; on macOS, Keychain service names are the same if env is unset): `GROKBOT_WEBHOOK_URL`, `GROKBOT_WEBHOOK_SECRET`, `GROKBOT_WEBHOOK_HEADER`. Never print those values.
+
+```sh
+# On the T3 host, from this checkout. Pair that host to its local Nightly first.
+uv run --frozen python setup.py pair --target mac --kind local --origin http://127.0.0.1:3773 \
+  --environment-id ENVIRONMENT_ID_FROM_INSPECT --accept-read-operate --token-stdin
+
+# Store the routine webhook (Keychain on macOS; export the same names on Linux).
+security add-generic-password -U -a "$USER" -s GROKBOT_WEBHOOK_URL -w '<POST URL from the routine>'
+security add-generic-password -U -a "$USER" -s GROKBOT_WEBHOOK_SECRET -w '<key from the routine>'
+
+# Journals on this host are picked up automatically. If the parent chat journals
+# live on another machine, either point T3_LAB_V2_STATE_DIR at a copy, or pass --tag mcp.
+uv run --frozen python listen.py test
+uv run --frozen python listen.py install --target mac --tag mcp
+uv run --frozen python listen.py status
+# uv run --frozen python listen.py uninstall
+```
+
+`install` writes a launchd agent (`com.t3-lab.listen`) on macOS or a systemd user unit (`t3-lab-listen.service`) on Linux. The service command has no secrets; the process reads env or Keychain at start. `listen.py test` POSTs one dummy event.
 
 ## First spawn
 

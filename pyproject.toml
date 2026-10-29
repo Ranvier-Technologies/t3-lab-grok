@@ -1,6 +1,6 @@
 [project]
 name = "t3-lab-grok"
-version = "0.5.2"
+version = "0.6.0"
 requires-python = ">=3.12"
 dependencies = [
     "certifi==2026.10.19",

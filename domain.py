@@ -71,25 +71,198 @@ def excerpt(text, finished):
     return "…" + tail.lstrip()
 
 
+def option_row(option):
+    """One phone-ready choice from a user_input question or an approval."""
+    if not isinstance(option, dict):
+        return None
+    label = option.get("label")
+    if not isinstance(label, str) or not label.strip():
+        return None
+    row = {"label": " ".join(label.split())}
+    description = option.get("description")
+    if isinstance(description, str) and description.strip() and description.strip() != row["label"]:
+        row["description"] = " ".join(description.split())
+    decision = option.get("decision")
+    if isinstance(decision, str) and decision.strip():
+        row["decision"] = decision.strip()
+    return row
+
+
+def opened_at(value):
+    """ISO timestamp T3 stores as createdAt on the runtime request."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return value.strip()
+
+
+def opened_label(value):
+    stamp = opened_at(value)
+    if stamp is None:
+        return None
+    return "opened " + datetime.fromisoformat(stamp.replace("Z", "+00:00")).strftime("%H:%M")
+
+
 def ask(request, items):
     """What a pending request asks. The text lives in the turn item that names the
     request; an approval's command sits in the command_execution sharing its nativeId."""
     item = next((item for item in items if item.get("requestId") == request.get("id")), {})
-    text = None
+    text, options = None, []
     if item.get("type") == "user_input_request":
         questions = item.get("questions") or []
         if questions and questions[0].get("question"):
             text = questions[0]["question"] + (f" (+{len(questions) - 1} more)" if len(questions) > 1 else "")
+        for option in (questions[0].get("options") or [] if questions else []):
+            row = option_row(option)
+            if row:
+                options.append(row)
     elif item.get("type") == "approval_request":
         native = (item.get("nativeItemRef") or {}).get("nativeId")
         command = next((other.get("input") for other in items if native and other.get("type") == "command_execution"
                         and (other.get("nativeItemRef") or {}).get("nativeId") == native), None)
         prompt = item.get("prompt")
         text = command + (" · " + prompt if prompt and prompt != command else "") if command else prompt or item.get("title")
+        for option in item.get("options") or []:
+            row = option_row(option)
+            if row:
+                options.append(row)
     data = {"kind": item.get("requestKind") or request.get("kind")}
     text = excerpt(text, True)
     if text:
         data["text"] = text
+    if options:
+        data["options"] = options
+    opened = opened_at(request.get("createdAt") or request.get("openedAt"))
+    if opened:
+        data["openedAt"] = opened
+    request_id = request.get("id")
+    if isinstance(request_id, str) and request_id.strip():
+        data["requestId"] = request_id.strip()
+    return data
+
+
+def linked_prs(*sources):
+    """Linked PRs from a shell row or projection thread. Snapshot only; no follow."""
+    seen, rows = set(), []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        items = [item for item in (source.get("pullRequests") or []) if isinstance(item, dict)]
+        for key in ("linkedPullRequest", "branchPullRequest"):
+            item = source.get(key)
+            if isinstance(item, dict):
+                items.append(item)
+        for item in items:
+            repository, number = item.get("repository"), item.get("number")
+            if not isinstance(repository, str) or not repository.strip() or not isinstance(number, int) or isinstance(number, bool):
+                continue
+            key = f"{repository.strip()}#{number}".casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            snapshot = item.get("snapshot") if isinstance(item.get("snapshot"), dict) else {}
+            state = snapshot.get("state") or item.get("state")
+            row = {"repository": repository.strip(), "number": number,
+                   "state": state if isinstance(state, str) and state else "unknown"}
+            title = snapshot.get("title") or item.get("title")
+            if isinstance(title, str) and title.strip():
+                row["title"] = " ".join(title.split())
+            checks = snapshot.get("checksState") or item.get("checksState")
+            if isinstance(checks, str) and checks:
+                row["checks"] = checks
+            review = snapshot.get("reviewDecision") or item.get("reviewDecision")
+            if isinstance(review, str) and review:
+                row["review"] = review
+            if snapshot.get("isDraft") is True or item.get("isDraft") is True:
+                row["draft"] = True
+            url = item.get("url")
+            if isinstance(url, str):
+                origin = url.strip()
+                if origin.startswith("https://") and not any(mark in origin for mark in " \t\r\n@\\"):
+                    row["url"] = origin
+            rows.append(row)
+    return rows
+
+
+def runtime_request(projection, request_id):
+    """The runtime request with this id, or None."""
+    return next((request for request in projection.get("runtimeRequests") or [] if request.get("id") == request_id), None)
+
+
+def request_turn_item(projection, request_id):
+    """The turn item that names this request, or an empty dict."""
+    return next((item for item in projection.get("turnItems") or [] if item.get("requestId") == request_id), {})
+
+
+def match_option(question, value):
+    """Wire value for a question option: exact or case-insensitive label/value match."""
+    text = str(value).strip()
+    folded = text.casefold()
+    for option in question.get("options") or []:
+        if not isinstance(option, dict):
+            continue
+        label = option.get("label") or ""
+        raw = option.get("value")
+        candidates = [label] + ([str(raw)] if raw is not None else [])
+        if text in candidates:
+            return raw if raw is not None else label
+        if folded in {item.casefold() for item in candidates}:
+            return raw if raw is not None else label
+    return None
+
+
+def user_input_answers(item, answer=None, option=None):
+    """answers map for runtime-request.respond from answer or option on the first question."""
+    questions = [question for question in (item.get("questions") or []) if isinstance(question, dict) and question.get("id")]
+    if not questions:
+        raise ValueError("This question has no readable details. Answer it in T3; nothing was sent.")
+    if answer is not None and option is not None:
+        raise ValueError("Pass answer or option, not both. Nothing was sent.")
+    if answer is None and option is None:
+        raise ValueError("A user_input request needs answer or option. Nothing was sent.")
+    extras = [question for question in questions[1:] if question.get("required") is not False]
+    if extras:
+        raise ValueError("This request has several required questions; answer it in T3. Nothing was sent.")
+    first = questions[0]
+    if option is not None:
+        matched = match_option(first, option)
+        if matched is None:
+            labels = ", ".join(choice.get("label") for choice in first.get("options") or [] if isinstance(choice, dict) and choice.get("label"))
+            raise ValueError(("option is not one of this question's choices" + (f" ({labels})" if labels else "") + ". Nothing was sent."))
+        value = [matched] if first.get("multiSelect") else matched
+    else:
+        text = str(answer).strip()
+        if not text:
+            raise ValueError("answer is empty. Nothing was sent.")
+        matched = match_option(first, text)
+        value = matched if matched is not None else text
+        if first.get("multiSelect") and matched is not None:
+            value = [matched]
+    return {first["id"]: value}
+
+
+def approval_decision(user_approved, decline_redirect):
+    """accept only with an explicit user_approved; decline_redirect is decline without that gate."""
+    if decline_redirect and user_approved is True:
+        raise ValueError("Pass user_approved or decline_redirect, not both. Nothing was sent.")
+    if decline_redirect:
+        return "decline"
+    if user_approved is True:
+        return "accept"
+    raise ValueError("Approvals need user_approved: true. To decline and send a follow-up, pass decline_redirect. Nothing was sent.")
+
+
+def already_resolved(thread_id, request):
+    """Result when T3 already has this request resolved (answered in the app, or a raced respond)."""
+    data = {"status": "already_resolved", "threadId": thread_id, "requestId": request.get("id"),
+            "kind": request.get("kind"), "resolvedBy": request.get("resolvedBy") or "t3"}
+    if request.get("resolvedAt"):
+        data["resolvedAt"] = request["resolvedAt"]
+    if request.get("decision"):
+        data["decision"] = request["decision"]
     return data
 
 
@@ -106,7 +279,7 @@ def message_dispatch_mode(mode, projection):
         raise ValueError("The active turn is not ready for steering. Wait or explicitly use mode queue; no message was sent.")
     nodes = {node["id"] for node in projection.get("nodes", []) if node.get("runId") == run["id"]}
     if any(request.get("nodeId") in nodes and request.get("status") == "pending" for request in projection.get("runtimeRequests", [])):
-        raise ValueError("Resolve the pending approval or input in T3. Steering cannot answer it; no message was sent.")
+        raise ValueError("Resolve the pending approval or input with answer_request. Steering cannot answer it; no message was sent.")
     return {"type": "steer_active", "targetRunId": run["id"]}
 
 
@@ -361,8 +534,8 @@ def link_line(row):
 def row_signature(row):
     """What the card waits on: status, the pending ask, the error, and the round."""
     ask = row.get("ask") if isinstance(row.get("ask"), dict) else {}
-    fields = [row.get("status"), ask.get("kind"), ask.get("text"), row.get("lastError"), row.get("round"),
-              row.get("queuePosition"), row.get("queueHeld"), row.get("queuedMessages")]
+    fields = [row.get("status"), ask.get("kind"), ask.get("text"), ask.get("options"), ask.get("openedAt"),
+              row.get("lastError"), row.get("round"), row.get("queuePosition"), row.get("queueHeld"), row.get("queuedMessages")]
     # Fixed-length and unambiguous, so it always fits the `since` schema whatever the error text.
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False, default=str).encode()).hexdigest()[:32]
 
@@ -422,11 +595,26 @@ def digest(rows, moment, observed_at):
             lines.append(inline_code(row.get("lastError")))
         if row.get("notice"):
             lines.append(inline_code(row["notice"]))
+        pending = row.get("ask") if isinstance(row.get("ask"), dict) else {}
+        if row["status"] in {"waiting_for_input", "waiting_for_approval"} and pending:
+            kind, text = pending.get("kind"), pending.get("text")
+            if kind == "command" and text:
+                lines.append((plain(kind) + " · " if kind else "") + inline_code(text))
+            elif kind or text:
+                lines.append(" · ".join(plain(bit) for bit in (kind, text) if bit))
+            labels = [option.get("label") if isinstance(option, dict) else option for option in (pending.get("options") or [])]
+            labels = [plain(label) for label in labels if label]
+            if labels:
+                lines.append(" · ".join(labels))
+            opened = opened_label(pending.get("openedAt"))
+            if opened:
+                lines.append(opened)
+            lines.append("resolve with " + inline_code("answer_request"))
         link = link_line(row)
         if link:
             lines.append(link)
     if moment == "wrap-up" and any(row["status"] in {"waiting_for_input", "waiting_for_approval"} for row in rows):
-        lines.append("When you reply in T3, tell me “continue” and I’ll pick it up.")
+        lines.append("Answer with `answer_request`, or in T3; then say “continue”.")
     out = ""
     for line in lines:
         if out:

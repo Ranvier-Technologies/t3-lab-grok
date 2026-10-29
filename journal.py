@@ -51,9 +51,9 @@ class Journal:
     def prepare(self, key, kind, target, environment, intent, thread_id=None, request=None):
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", key):
             raise ValueError("requestKey must be a stable 1-128 character key using letters, digits, dots, colons, underscores or hyphens.")
-        if kind not in {"launch", "send", "attach"}:
+        if kind not in {"launch", "send", "attach", "answer"}:
             raise ValueError("Unsupported operation.")
-        if kind == "send":
+        if kind in {"send", "answer"}:
             self.latest(thread_id)
         if kind == "attach" and not thread_id:
             raise ValueError("attach needs the existing thread's id. Nothing was recorded.")
@@ -75,6 +75,8 @@ class Journal:
                 payload["initialMessage"]["messageId"] = message
             elif kind == "send":
                 payload.update(type="message.dispatch", messageId=message)
+            elif kind == "answer":
+                payload.update(type="runtime-request.respond")
             # An attach row records an existing, already verified thread. Nothing is sent to T3 for it, so it is
             # accepted on insert; its command/message ids are placeholders that no T3 message ever carries.
             state = "accepted" if kind == "attach" else "prepared"
@@ -95,9 +97,9 @@ class Journal:
 
     def latest(self, thread_id):
         with self.database() as db:
-            row = db.execute("SELECT * FROM operations WHERE thread_id=? AND state!='refused' ORDER BY seq DESC LIMIT 1", (thread_id,)).fetchone()
+            row = db.execute("SELECT * FROM operations WHERE thread_id=? AND state!='refused' AND kind IN ('launch','send','attach') ORDER BY seq DESC LIMIT 1", (thread_id,)).fetchone()
             data = self.decode(row)
-            data["round"] = db.execute("SELECT COUNT(*) FROM operations WHERE thread_id=? AND state!='refused' AND seq<=?", (thread_id, data["seq"])).fetchone()[0]
+            data["round"] = db.execute("SELECT COUNT(*) FROM operations WHERE thread_id=? AND state!='refused' AND kind IN ('launch','send','attach') AND seq<=?", (thread_id, data["seq"])).fetchone()[0]
             return data
 
     def threads(self):

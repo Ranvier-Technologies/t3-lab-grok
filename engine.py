@@ -5,8 +5,9 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from client import AuthenticationRequired, Client, Credentials, MutationUnknown, load_targets
-from domain import (thread_id as valid_thread_id, canonical_moment, digest, dispatch_mode_from_shell, git_value, listed_thread,
-                    observe, resolve_project, row_signature, shell_can_steer)
+from domain import (already_resolved, approval_decision, thread_id as valid_thread_id, canonical_moment, digest,
+                    dispatch_mode_from_shell, git_value, linked_prs, listed_thread, observe, request_turn_item,
+                    resolve_project, row_signature, runtime_request, shell_can_steer, user_input_answers)
 from journal import Journal
 
 
@@ -105,6 +106,11 @@ class Engine:
                 receipt = await client.rpc(method, operation["payload"])
                 if operation["kind"] == "launch" and receipt.get("threadId") != operation["thread_id"]:
                     raise MutationUnknown("T3 returned a different thread. Reconcile the original recorded operation.")
+                if operation["kind"] == "answer":
+                    redirect = (operation.get("request") or {}).get("decline_redirect")
+                    if redirect:
+                        receipt = {**(receipt or {}), "redirect": await client.rpc(
+                            "orchestration.dispatchCommand", self.redirect_payload(operation, redirect))}
                 journal.mark(operation["request_key"], "accepted", receipt)
                 state = "accepted"
             except AuthenticationRequired:
@@ -126,7 +132,7 @@ class Engine:
         data = {"threadId": thread_id, "status": "unknown", "settled": False, "lastAssistantMessage": None, "latestAssistantText": None,
                 "lastError": None, "round": operation["round"], "operationState": operation["state"], "observedAt": None}
         project = {"workspaceRoot": "", "title": "Unconfirmed project"}
-        thread = {}
+        thread, summary = {}, {}
         pending_runs = True
         try:
             projection = await client.projection(thread_id, bounded=True)
@@ -177,6 +183,9 @@ class Engine:
                     project=Path(project["workspaceRoot"]).name or project["title"], place=place_label(checkout, project["workspaceRoot"], principal),
                     environment=target.environment_id, webOrigin=target.web_origin, target=target.id, checkout=checkout,
                     runtimeMode=thread.get("runtimeMode", launch["intent"]["runtimeMode"]), attached=launch["kind"] == "attach")
+        prs = linked_prs(thread, summary)
+        if prs:
+            data["prs"] = prs
         return self.credentials.redact(data)
 
     async def add_project(self, arguments):
@@ -277,6 +286,66 @@ class Engine:
         return self.attached(operation, already=False)
 
     @staticmethod
+    def redirect_payload(operation, text):
+        """Stable follow-up after a declined approval; ids derive from the answer row so retries match."""
+        return {"type": "message.dispatch", "commandId": str(uuid.uuid5(uuid.UUID(operation["command_id"]), "t3-lab-redirect")),
+                "threadId": operation["thread_id"], "messageId": str(uuid.uuid5(uuid.UUID(operation["message_id"]), "t3-lab-redirect")),
+                "text": text, "attachments": [], "createdBy": "user", "creationSource": "mcp",
+                "dispatchMode": {"type": "queue_after_active"}}
+
+    async def answer(self, journal, arguments):
+        """Answer a pending user_input or approval via runtime-request.respond."""
+        key, thread_id, request_id = arguments["requestKey"], arguments["threadId"], arguments["requestId"]
+        previous = journal.find(key)
+        if previous:
+            if previous["kind"] != "answer" or {name: value for name, value in (previous["request"] or {}).items() if not name.startswith("_")} != arguments:
+                raise ValueError("This requestKey records different arguments. Recover the original or use a new key for a new operation; nothing was sent.")
+            return await self.finish_answer(journal, previous)
+        current = journal.latest(thread_id)
+        target = self.target(current["target"], current["environment"])
+        client = Client(target, self.credentials)
+        try:
+            projection = await client.projection(thread_id, bounded=True)
+        except AuthenticationRequired:
+            raise
+        except (ValueError, OSError, TimeoutError):
+            raise ValueError("That thread's pending request could not be read. Nothing was sent.") from None
+        found = runtime_request(projection, request_id)
+        if found is None:
+            raise ValueError("No request with that id is pending on this thread. Nothing was sent.")
+        if found.get("status") != "pending":
+            return already_resolved(thread_id, found)
+        item = request_turn_item(projection, request_id)
+        if found.get("kind") == "user_input":
+            if arguments.get("decline_redirect") is not None:
+                raise ValueError("decline_redirect is for approvals. Nothing was sent.")
+            intent = {"requestId": request_id, "answers": user_input_answers(item, arguments.get("answer"), arguments.get("option"))}
+            kind = "user_input"
+        else:
+            if arguments.get("answer") is not None or arguments.get("option") is not None:
+                raise ValueError("answer and option are for user_input questions. Nothing was sent.")
+            intent = {"requestId": request_id, "decision": approval_decision(arguments.get("user_approved"), arguments.get("decline_redirect"))}
+            kind = found.get("kind") or "approval"
+        record = {**arguments, "_kind": kind}
+        operation = journal.prepare(key, "answer", current["target"], current["environment"], intent, thread_id, request=record)
+        return await self.finish_answer(journal, operation)
+
+    async def finish_answer(self, journal, operation):
+        result = await self.submit(journal, operation)
+        request_id = operation["intent"]["requestId"]
+        if result.get("operationState") != "accepted":
+            return result
+        kind = (operation.get("request") or {}).get("_kind") or ("user_input" if operation["intent"].get("answers") else "approval")
+        result.update(status="answered", requestId=request_id, kind=kind, redirected=bool((operation.get("request") or {}).get("decline_redirect")))
+        if operation["intent"].get("decision"):
+            result["decision"] = operation["intent"]["decision"]
+        if result.get("redirected"):
+            result["messageId"] = self.redirect_payload(operation, "")["messageId"]
+        else:
+            result.pop("messageId", None)
+        return result
+
+    @staticmethod
     def attached(operation, already):
         return {"threadId": operation["thread_id"], "requestKey": operation["request_key"], "target": operation["target"],
                 "environmentId": operation["environment"], "projectId": operation["intent"].get("projectId"),
@@ -309,6 +378,8 @@ class Engine:
             return await self.add_project(arguments)
         if name == "attach_thread":
             return await self.attach(journal, arguments)
+        if name == "answer_request":
+            return await self.answer(journal, arguments)
         if name in {"spawn_thread", "send_to_thread"}:
             key = arguments["requestKey"]
             previous = journal.find(key)
@@ -444,4 +515,26 @@ class Engine:
                 else:
                     content["digest"] = "No changes since the last update. Do not write anything to the user."
             return content
+        if name == "thread_prs":
+            async def one(thread_id):
+                operation = journal.latest(thread_id)
+                launch = journal.launch(thread_id)
+                target = self.target(operation["target"], operation["environment"])
+                client = Client(target, self.credentials)
+                listing = await self.thread_listing(client, thread_id)
+                thread = {}
+                if not linked_prs({}, listing):
+                    try:
+                        projection = await client.projection(thread_id, bounded=True)
+                        thread = projection.get("thread") or {}
+                        if thread.get("id") not in {None, thread_id}:
+                            raise ValueError("The server returned a different thread; its result was not used.")
+                        if thread.get("projectId") and thread.get("projectId") != launch["intent"].get("projectId"):
+                            raise ValueError("The server thread now belongs to a different project. Its result was not used.")
+                    except AuthenticationRequired:
+                        raise
+                    except (ValueError, OSError, TimeoutError):
+                        thread = {}
+                return {"threadId": thread_id, "prs": linked_prs(thread, listing)}
+            return {"threads": list(await asyncio.gather(*(one(thread) for thread in arguments["threadIds"])))}
         raise ValueError("Unknown plugin tool.")

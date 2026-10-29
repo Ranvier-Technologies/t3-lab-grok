@@ -27,8 +27,10 @@ def shell_thread(thread_id, projection):
             "modelSelection": thread.get("modelSelection"), "runtimeMode": thread.get("runtimeMode"),
             "worktreePath": thread.get("worktreePath"), "activityRunStatus": status,
             "activeRunId": run.get("id") if status in {"preparing", "starting", "running"} else None,
-            "pendingRuntimeRequest": None if pending is None else {"id": pending.get("id"), "kind": pending.get("kind")},
-            "pendingBackgroundTasks": []}
+            "pendingRuntimeRequest": None if pending is None else {"id": pending.get("id"), "kind": pending.get("kind"),
+                                                                   "createdAt": pending.get("createdAt")},
+            "pendingBackgroundTasks": [], "pullRequests": thread.get("pullRequests"),
+            "linkedPullRequest": thread.get("linkedPullRequest"), "branchPullRequest": thread.get("branchPullRequest")}
 
 
 class FakeClient:
@@ -372,3 +374,64 @@ class Operations(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Card: expand", content["digest"])
         self.assertNotIn("tmp/other-worktree", content["digest"])
         self.assertEqual(content["digest"].count("```\nt3code://threads/"), 2)
+
+    def waiting(self, thread_id, kind="user_input", items=None, created_at="2026-10-29T16:42:03.000Z"):
+        projection = FakeClient.projections[thread_id]
+        run = projection["runs"][-1]
+        run["status"] = "running"
+        projection["nodes"] = [{"id": "request-node", "runId": run["id"]}]
+        request = {"id": "rq1", "nodeId": "request-node", "kind": kind, "status": "pending", "createdAt": created_at}
+        projection["runtimeRequests"] = [request]
+        projection["turnItems"] = [{"runId": run["id"], **item} for item in (items or [])]
+        return projection
+
+    async def test_status_and_card_show_a_pending_question_with_options(self):
+        launch = await self.launch()
+        self.waiting(launch["threadId"], "user_input", [{
+            "type": "user_input_request", "requestId": "rq1", "requestKind": "user_input",
+            "questions": [{"id": "scope", "header": "Scope", "question": "Which parts should switch to English?",
+                           "options": [{"label": "Card UI only (Recommended)", "description": "Translate the card's own labels."},
+                                       {"label": "Just reply in English", "description": "Keep the card in Spanish."}]}]}])
+        status = await self.engine.call("delegation_status", {"threadIds": [launch["threadId"]], "moment": "check-in"}, OWNER)
+        row = status["rows"][0]
+        self.assertEqual(row["status"], "waiting_for_input")
+        self.assertEqual(row["ask"]["text"], "Which parts should switch to English?")
+        self.assertEqual([option["label"] for option in row["ask"]["options"]],
+                         ["Card UI only (Recommended)", "Just reply in English"])
+        self.assertEqual(row["ask"]["openedAt"], "2026-10-29T16:42:03.000Z")
+        self.assertIn("user\\_input · Which parts should switch to English?", status["digest"])
+        self.assertIn("Card UI only (Recommended) · Just reply in English", status["digest"])
+        self.assertIn("opened 16:42", status["digest"])
+        from domain import delegation_card
+        card = delegation_card(row, "update", status["digest"])
+        self.assertEqual(card["ask"], row["ask"])
+        self.assertEqual(card["status"], "waiting")
+
+    async def test_status_shows_a_pending_approval(self):
+        launch = await self.launch()
+        self.waiting(launch["threadId"], "command", [{
+            "type": "approval_request", "requestId": "rq1", "requestKind": "command", "prompt": "touch probe.txt",
+            "options": [{"decision": "accept", "label": "Allow"}, {"decision": "decline", "label": "Deny"}]}],
+                    created_at="2026-10-29T17:05:00.000Z")
+        status = await self.engine.call("delegation_status", {"threadIds": [launch["threadId"]], "moment": "check-in"}, OWNER)
+        self.assertEqual(status["rows"][0]["status"], "waiting_for_approval")
+        self.assertEqual(status["rows"][0]["ask"]["text"], "touch probe.txt")
+        self.assertEqual([option["label"] for option in status["rows"][0]["ask"]["options"]], ["Allow", "Deny"])
+        self.assertIn("command · ` touch probe.txt `", status["digest"])
+        self.assertIn("Allow · Deny", status["digest"])
+
+    async def test_thread_prs_reads_linked_snapshots_without_following(self):
+        launch = await self.launch()
+        FakeClient.projections[launch["threadId"]]["thread"]["pullRequests"] = [{
+            "repository": "example/repo", "number": 13, "url": "https://github.com/example/repo/pull/13",
+            "snapshot": {"state": "open", "title": "Surface pending asks", "checksState": "passing",
+                         "reviewDecision": "review-required"}}]
+        expected = {"repository": "example/repo", "number": 13, "state": "open", "title": "Surface pending asks",
+                    "checks": "passing", "review": "review-required", "url": "https://github.com/example/repo/pull/13"}
+        listed = await self.engine.call("thread_prs", {"threadIds": [launch["threadId"]]}, OWNER)
+        self.assertEqual(listed, {"threads": [{"threadId": launch["threadId"], "prs": [expected]}]})
+        observed = await self.engine.call("read_thread", {"threadId": launch["threadId"]}, OWNER)
+        self.assertEqual(observed["prs"], [expected])
+        status = await self.engine.call("delegation_status", {"threadIds": [launch["threadId"]], "moment": "check-in"}, OWNER)
+        self.assertEqual(status["rows"][0]["prs"], [expected])
+        self.assertNotIn("example/repo", status["digest"])

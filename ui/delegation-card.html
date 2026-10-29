@@ -341,6 +341,15 @@
   function askLines(ask, agent) {
     var lines = [(agent && agent.icon ? agent.name : "T3") + " " + (Object.prototype.hasOwnProperty.call(ASKS, ask.kind) ? ASKS[ask.kind] : "is waiting for you")];
     if (ask.text) lines.push(ask.kind === "command" ? { command: String(ask.text) } : String(ask.text));
+    var labels = (Array.isArray(ask.options) ? ask.options : []).map(function (option) {
+      return typeof option === "string" ? option : (option && option.label ? String(option.label) : "");
+    }).filter(Boolean);
+    if (labels.length) lines.push(labels.join(" · "));
+    if (ask.openedAt) {
+      var opened = Date.parse(ask.openedAt);
+      lines.push("opened " + (isNaN(opened) ? String(ask.openedAt) : new Date(opened).toISOString().slice(11, 16)));
+    }
+    lines.push("resolve with answer_request");
     return lines;
   }
 
@@ -448,7 +457,13 @@
 
     var lines = notice ? notice.split("\n").map(plainLine).filter(Boolean) : parsed.body;
     if (!notice && status === "waiting" && card.ask && card.ask.kind) {
-      lines = askLines(card.ask, agent).concat(lines.filter(function (line) { return !WAITING_LINE.test(line); }));
+      lines = askLines(card.ask, agent).concat(lines.filter(function (line) {
+        if (WAITING_LINE.test(line)) return false;
+        if (card.ask.text && line.indexOf(card.ask.text) >= 0) return false;
+        if (line.indexOf("opened ") === 0) return false;
+        if (card.ask.kind && line.indexOf(card.ask.kind) === 0) return false;
+        return true;
+      }));
     }
     setSummary(lines.length ? lines : [plainLine(card.excerpt || "") || IDLE[status]]);
 

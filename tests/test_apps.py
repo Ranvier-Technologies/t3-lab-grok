@@ -78,6 +78,10 @@ class Apps(unittest.IsolatedAsyncioTestCase):
         self.assertIn('LINKS[urls.app ? "app/" + mode : urls.web ? "web/" + mode : "none"]', html)
         self.assertIn('"app/open"', html)
         self.assertIn('request("ui/open-link", { url: $("open").dataset.url })', html)
+        self.assertIn("ask.options", html)
+        self.assertIn('labels.join(" · ")', html)
+        self.assertIn('ask.openedAt', html)
+        self.assertIn("answer_request", html)
 
         self.assertIn('id="hint"', html)
         self.assertIn("Open app", html)
@@ -101,7 +105,7 @@ class Apps(unittest.IsolatedAsyncioTestCase):
             else:
                 self.assertNotIn("_meta", dumped)
                 self.assertNotIn("meta", dumped)
-        for data_tool in ("spawn_thread", "await_thread", "delegation_status", "list_targets", "list_threads"):
+        for data_tool in ("spawn_thread", "await_thread", "delegation_status", "list_targets", "list_threads", "thread_prs"):
             self.assertIn(data_tool, names)
 
     async def test_show_delegation_keeps_the_markdown_digest(self):
@@ -162,6 +166,22 @@ class Apps(unittest.IsolatedAsyncioTestCase):
         mixed = digest([row(target="mac"), row(n=2, target="omarchy")], "check-in", None)
         self.assertIn("several projects or targets", mixed)
         self.assertIn("· repo · omarchy", mixed)
+        question = digest([row(status="waiting_for_input", ask={
+            "kind": "user_input", "text": "Which parts should switch to English?", "openedAt": "2026-10-29T16:42:03.000Z",
+            "options": [{"label": "Card UI only (Recommended)"}, {"label": "Just reply in English"}]})], "check-in", 0)
+        self.assertIn("Needs your attention: #1 waiting for your reply", question)
+        self.assertIn("user\\_input · Which parts should switch to English?", question)
+        self.assertIn("Card UI only (Recommended) · Just reply in English", question)
+        self.assertIn("opened 16:42", question)
+        self.assertIn("answer_request", question)
+        approval = digest([row(status="waiting_for_approval", ask={
+            "kind": "command", "text": "touch probe.txt", "openedAt": "2026-10-29T17:05:00.000Z",
+            "options": [{"label": "Allow", "decision": "accept"}, {"label": "Deny", "decision": "decline"}]})], "wrap-up", 0)
+        self.assertIn("Needs your attention: #1 waiting for your approval", approval)
+        self.assertIn("command · ` touch probe.txt `", approval)
+        self.assertIn("Allow · Deny", approval)
+        self.assertIn("opened 17:05", approval)
+        self.assertIn("answer_request", approval)
 
     async def test_missing_thread_is_an_error_without_a_card(self):
         result = await self.call("show_delegation", {"threadId": "019f0aae-aaaa-4222-8333-444455556666", "phase": "handoff", "owner": OWNER})
@@ -224,3 +244,10 @@ class Apps(unittest.IsolatedAsyncioTestCase):
         ask = {"kind": "command", "text": "touch /tmp/t3card/probe/claude-approval-probe.txt · Create probe file"}
         self.assertEqual(delegation_card(row(status="waiting_for_approval", ask=ask), "update", "digest")["ask"], ask)
         self.assertNotIn("ask", delegation_card(row(status="waiting_for_approval"), "update", "digest"))
+        question = {"kind": "user_input", "text": "Which parts should switch to English?",
+                    "openedAt": "2026-10-29T16:42:03.000Z",
+                    "options": [{"label": "Card UI only (Recommended)", "description": "Translate the card's own labels."},
+                                {"label": "Just reply in English"}]}
+        card = delegation_card(row(status="waiting_for_input", ask=question), "update", "digest")
+        self.assertEqual(card["ask"], question)
+        self.assertEqual(card["status"], "waiting")

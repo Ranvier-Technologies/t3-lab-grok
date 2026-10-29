@@ -154,3 +154,4 @@ Status vocabulary: the card's **Working** = `running`; **Turn done** = the turn 
 
 - Credentials expire after about 30 days; `status` shows when re-pairing is needed. Re-pairing is step 3 with a new code.
 - Optional: offer the user a quiet daily routine that runs `python3 scripts/doctor-targets.py` and `setup.py status --probe` and alerts only when pairing expires soon or a target becomes unreachable. Silence on success.
+- Proactive notifications: on the T3 host (not the paused bot box), `uv run --frozen python listen.py install --target <TARGET_ID> --tag mcp` after pairing that host to local Nightly. It POSTs `request.opened` / `request.resolved` / `thread.finished` to a Grok Bot webhook (`GROKBOT_WEBHOOK_URL` / `GROKBOT_WEBHOOK_SECRET`, env or Keychain). A `request.opened` is answered with `answer_request`. Never print those secrets. See the README host-listener section.

@@ -108,6 +108,8 @@ class Wait(unittest.IsolatedAsyncioTestCase):
         long = row_signature({"status": "failed", "lastError": "x" * 100000, "round": 1})
         self.assertEqual(len(long), 32)
         self.assertNotEqual(row_signature({"status": "a|b", "round": 1}), row_signature({"status": "a", "ask": {"kind": "b"}, "round": 1}))
+        self.assertNotEqual(row_signature({"status": "waiting_for_input", "ask": {"kind": "user_input", "text": "A"}, "round": 1}),
+                            row_signature({"status": "waiting_for_input", "ask": {"kind": "user_input", "text": "A", "options": [{"label": "Yes"}]}, "round": 1}))
         self.assertEqual(row_signature({"status": "running", "round": 1}), row_signature({"status": "running", "round": 1}))
 
     async def test_owner_file_fallback_uses_the_server_config_root(self):

@@ -608,7 +608,7 @@ wheels = [
 
 [[package]]
 name = "t3-lab-grok"
-version = "0.5.2"
+version = "0.6.0"
 source = { virtual = "." }
 dependencies = [
     { name = "certifi" },

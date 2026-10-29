@@ -42,8 +42,20 @@ SCHEMAS = {
                       ["target", "threadId", "requestKey"]),
     "send_to_thread": ({"threadId": THREAD, "requestKey": KEY, "message": {"type": "string", "minLength": 1, "maxLength": 100000},
                         "mode": {"enum": ["steer", "queue"],
-                                 "description": "Default: steer for threads this chat launched, queue for attached threads. steer targets running work or starts a new turn when idle. queue waits behind active work or starts when idle. Steering may interrupt/restart depending on provider. Neither mode answers approvals."},
+                                 "description": "Default: steer for threads this chat launched, queue for attached threads. steer targets running work or starts a new turn when idle. queue waits behind active work or starts when idle. Steering may interrupt/restart depending on provider. Neither mode answers approvals; use answer_request."},
                         "owner": OWNER}, ["threadId", "requestKey", "message"]),
+    "answer_request": ({"threadId": THREAD, "requestKey": KEY,
+                        "requestId": {"type": "string", "minLength": 1, "maxLength": 256,
+                                      "description": "T3 runtime request id from the pending ask."},
+                        "answer": {"type": "string", "minLength": 1, "maxLength": 100000,
+                                   "description": "Free-text reply to a user_input question (first question)."},
+                        "option": {"type": "string", "minLength": 1, "maxLength": 2000,
+                                   "description": "Label of one option on a user_input question (first question)."},
+                        "user_approved": {"type": "boolean",
+                                          "description": "Required true to accept an approval. Pass only after the user's yes for this request."},
+                        "decline_redirect": {"type": "string", "minLength": 1, "maxLength": 100000,
+                                             "description": "Decline an approval and send this text as the next instruction. Does not need user_approved."},
+                        "owner": OWNER}, ["threadId", "requestKey", "requestId"]),
     "read_thread": ({"threadId": THREAD, "maxChars": {"type": "integer", "minimum": 100, "maximum": 20000}, "offset": {"type": "integer", "minimum": 0, "description": "Character offset into the reply, to page past maxChars (default 0 = head)."}, "owner": OWNER}, ["threadId"]),
     "await_thread": ({"threadId": THREAD, "maxChars": {"type": "integer", "minimum": 100, "maximum": 20000}, "offset": {"type": "integer", "minimum": 0, "description": "Character offset into the reply, to page past maxChars (default 0 = head)."}, 
                       "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 45}, "owner": OWNER}, ["threadId"]),
@@ -53,6 +65,8 @@ SCHEMAS = {
                                            "description": "Card long-poll: hold up to this many seconds until a row's signature differs from `since`."},
                            "since": {"type": "string", "maxLength": 4000, "description": "The `signature` from the previous result or card."}}, ["threadIds", "moment"]),
     "show_delegation": ({"threadId": THREAD, "phase": PHASE, "owner": OWNER}, ["threadId", "phase"]),
+    "thread_prs": ({"threadIds": {"type": "array", "items": THREAD, "minItems": 1, "maxItems": 10, "uniqueItems": True},
+                    "owner": OWNER}, ["threadIds"]),
 }
 CARD_URI = "ui://t3-lab/delegation-card"
 CARD_MIME = "text/html;profile=mcp-app"
@@ -65,11 +79,13 @@ DESCRIPTIONS = {
     "list_threads": "List only operations this parent chat owns, including pending/unconfirmed requests. Recover by recorded requestKey, not by title/date or another chat's history.",
     "spawn_thread": "Launch one ordinary T3 thread on the selected official environment. It belongs to this parent chat's local journal, not a fabricated T3 parent. Choose the project with projectId or projectTitle (see list_projects). Otherwise a local checkout's Git project, the default set by setup.py bind, or T3's scratch \"No project\" is used; the response names the resolved project (resolvedBy) and warns on a fallback. The response also carries the handoff digest to paste. Pass the actual local checkout for local targets; remote targets run in the project root with workspace shared. runtimeMode defaults to full-access; pass a restricted mode explicitly to override. shared sees uncommitted work; worktree starts at the current local HEAD commit. requestKey and exact payload persist before sending, so recovery uses the same command/thread/message IDs. An unconfirmed outcome is unknown, not failure; do not launch a replacement.",
     "attach_thread": "Attach an existing T3 thread (one this chat did not launch) to this chat's journal so send_to_thread, read_thread, await_thread and delegation_status work on it. The thread must exist on the target (checked from the shell snapshot, or the bounded snapshot when the shell does not list it); if it does not, nothing is recorded. Nothing is sent to T3. Attaching a thread already in this journal returns the existing record; a retry with the same requestKey and arguments is idempotent, and the same requestKey with different arguments is refused. On an attached thread send_to_thread defaults to mode queue; pass mode steer explicitly to redirect running work. read/await return the thread's latest round until this chat sends its own message.",
-    "send_to_thread": "Send to an owned or attached thread. Default mode: steer for threads this chat launched, queue for attached threads. mode queue schedules behind active work or starts when idle, and makes no T3 read: it uses the project id already stored in the journal. mode steer reads only the shell row's active run, status, and pending request; if those are missing or the shell cannot be read, steer fails and tells you to pass mode queue. It does not download the thread or switch to queue. Steer still refuses a shell project that differs from the journal. Steering may interrupt/restart depending on provider; unsupported steering is not silently queued. Questions/approvals remain in T3. A queued or held message is not completed. Use a new stable requestKey per message; recover unknown outcomes with identical arguments and key. Acceptance does not prove provider consumption or completion.",
+    "send_to_thread": "Send to an owned or attached thread. Default mode: steer for threads this chat launched, queue for attached threads. mode queue schedules behind active work or starts when idle, and makes no T3 read: it uses the project id already stored in the journal. mode steer reads only the shell row's active run, status, and pending request; if those are missing or the shell cannot be read, steer fails and tells you to pass mode queue. It does not download the thread or switch to queue. Steer still refuses a shell project that differs from the journal. Steering may interrupt/restart depending on provider; unsupported steering is not silently queued. Questions/approvals stay pending until answer_request. A queued or held message is not completed. Use a new stable requestKey per message; recover unknown outcomes with identical arguments and key. Acceptance does not prove provider consumption or completion.",
+    "answer_request": "Answer a pending T3 user_input or approval on an owned or attached thread. user_input: pass answer (text) or option (a choice label). Approvals: accept only with user_approved true after the user's yes for this request; to decline and continue, pass decline_redirect (the follow-up text). Idempotent on requestKey: a repeat with the same key and arguments is a no-op. If the request was already resolved in T3, returns already_resolved with who/when instead of an error. Does not send model or provider fields.",
     "read_thread": "Read the latest round of a thread this chat owns, with current state and response. The read uses a bounded snapshot of recent activity, not the thread's full history. Long replies return the head with truncated and totalChars; page with offset. No previous-round reply is returned for an unconfirmed send. Not found/unreadable data is unknown; never switch environments to resolve it.",
     "await_thread": "Wait at most 45 seconds for the owned thread to settle or need the user. Timeout does not cancel or fail it. Await again on the same ID; background children mean work remains. No automatic idle-chat wake is promised.",
-    "delegation_status": "Read only this delegation's owned IDs (any mix of targets) and return a compact Markdown digest, one section per environment. Paste digest verbatim as normal assistant text, not a code block; write your synthesis separately. handoff after launch, update only for meaningful attention, check-in when asked, wrap-up after synthesis. changed=false means write nothing. Links are server-identity-specific; never build them yourself. The delegation card long-polls this (moment check-in, waitSeconds, since); do not poll it yourself while that card is visible and do not pass waitSeconds from chat.",
+    "delegation_status": "Read only this delegation's owned IDs (any mix of targets) and return a compact Markdown digest, one section per environment. Waiting rows include ask (kind, prompt, options, openedAt, requestId) in both the digest and each row; the digest and card point at answer_request to resolve it. Linked PRs appear as prs when the snapshot already has them. Paste digest verbatim as normal assistant text, not a code block; write your synthesis separately. handoff after launch, update only for meaningful attention, check-in when asked, wrap-up after synthesis. changed=false means write nothing. Links are server-identity-specific; never build them yourself. The delegation card long-polls this (moment check-in, waitSeconds, since); do not poll it yourself while that card is visible and do not pass waitSeconds from chat.",
     "show_delegation": "Render one delegation card for an owned thread. Call once after spawn_thread with phase handoff. Always surface the tool content (Markdown digest) in the chat as the visible trail — even when an MCP App iframe mounts in the tool-result panel; tell the user to expand show_delegation there (like tldraw). The iframe polls delegation_status and updates in place; do not call this for update. Call again with phase wrap-up only if no card rendered. Do not invent links.",
+    "thread_prs": "On-demand linked PR status for threads this chat owns. Pulls the current snapshot (state, checks, review) from the shell or a bounded read; does not watch or follow. read_thread / delegation_status also carry a prs field when the snapshot already has links.",
 }
 
 
@@ -90,12 +106,12 @@ def build_server(config_root=None, state_root=None):
     config_root = config_root or os.environ.get("T3_LAB_V2_CONFIG_DIR") or Path.home() / ".config/t3-lab/v2"
     state_root = state_root or os.environ.get("T3_LAB_V2_STATE_DIR") or Path.home() / ".local/state/t3-lab-v2/chats"
     engine = Engine(config_root, state_root)
-    app = Server("t3-lab-grok", version="0.5.2")
+    app = Server("t3-lab-grok", version="0.6.0")
     definitions = {name: {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
                    for name, (properties, required) in SCHEMAS.items()}
 
     def tool_definition(name, schema):
-        writing = name in {"spawn_thread", "send_to_thread", "add_project"}
+        writing = name in {"spawn_thread", "send_to_thread", "add_project", "answer_request"}
         annotations = {"readOnlyHint": not writing, "destructiveHint": writing, "openWorldHint": writing, "idempotentHint": True}
         if name == "attach_thread":
             # Writes only this chat's local journal; it reads T3 but sends nothing to it.

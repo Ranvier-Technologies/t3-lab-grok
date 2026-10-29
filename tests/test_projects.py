@@ -188,7 +188,7 @@ class Projects(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.spawn(key="ok", target="mac", checkout=str(checkout), projectTitle="repo"))["projectId"], "p-local")
 
     async def test_add_project_rejects_empty_or_relative_paths(self):
-        for root in ("   ", "coding/app", "./app", "~/coding/app"):
+        for root in ("   ", "project/app", "./app", "~/project/app"):
             with self.assertRaises(ValueError):
                 await self.engine.call("add_project", {"target": "box", "requestKey": "bad", "workspaceRoot": root}, OWNER)
         self.assertEqual(FakeClient.calls, [])

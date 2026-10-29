@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0
+
+Pending asks, on-demand PR status, phone-side answers, and a host listener.
+
+- **`ask` on waiting rows** includes `kind`, prompt `text`, `options` (labels, and a description or decision when T3 sent one), `openedAt` (T3's `createdAt`), and `requestId`. `delegation_status` prints those in the digest; the card paints the same `ask`. Both point at `answer_request` to resolve the pending request.
+- **`thread_prs(threadIds)`** lists linked PRs for journaled threads from the shell or a bounded snapshot: `state`, `checks`, `review`. `read_thread` / `delegation_status` also carry a `prs` field when the snapshot already has links. Pull only; no watch.
+- **`answer_request`** answers a pending `user_input` or approval (`orchestration.dispatchCommand` / `runtime-request.respond`). `user_input`: `answer` or `option` on the first question. Approvals accept only with `user_approved: true`; `decline_redirect` declines and queues the follow-up. Idempotent on `requestKey`. Already resolved in T3 returns `already_resolved`. Steer names this tool instead of dead-ending. No `model`, `provider`, or `modelSelection` in the T3 payload.
+- **`listen.py`** is a host-side webhook listener (next to Nightly, not on the paused bot box). It subscribes to `orchestration.subscribeShell` and POSTs `request.opened` (with options), `request.resolved`, and `thread.finished` for journaled (or `--tag`) threads. `install` / `uninstall` write a launchd agent or systemd user unit. A `request.opened` event is the cue to call `answer_request`.
+- **`certifi` is pinned to 2026.10.19** (master had regressed to 2026.7.22). `uv.lock` own-package version matches 0.6.0. Thread-id forms now also apply to `answer_request` and `thread_prs`.
+
 ## 0.5.2
 
 Thread tools accept the ids T3 gives to threads started over MCP.

@@ -45,10 +45,13 @@ Await every owned child until it settles (`timeoutSeconds=45`). Timeout / queued
 
 Settlement:
 - Done for synthesis: `settled=true` and `status=completed` (plus delivery when present).
-- Human pause: `waiting_for_approval` or `waiting_for_input` with `settled=true` — tell the user where to act in T3; do not fabricate an approval tool. After they finish, they say "continue".
+- Human pause: `waiting_for_approval` or `waiting_for_input` with `settled=true`. Quote the row's `ask` (kind, prompt, options, openedAt, requestId) from `delegation_status` or `read_thread`; the digest and card already show it. Answer with `answer_request` (same `threadId`, the pending `requestId`, a new stable `requestKey`). `user_input`: pass `answer` (text) or `option` (a choice label). Approvals: accept only with `user_approved: true` after the user's yes for that request; to decline and keep moving, pass `decline_redirect` with the next instruction. If T3 already resolved it, the result is `already_resolved` (not an error). Then await the same thread.
+- Linked PRs: `thread_prs` (or the `prs` field on a read/status row) for state, checks, and review. Pull only; do not watch or follow.
 - `background` means the turn ended but children still run — keep awaiting.
 
 Use `moment=update` only for a new failure, question, approval, connection issue, or plan change. If `changed=false`, write nothing. Use `check-in` only when the user asks for status.
+
+A paused parent chat cannot hold a T3 subscription. On the T3 host, `listen.py` POSTs `request.opened` (with options), `request.resolved`, and `thread.finished` for journaled (or `--tag`) threads to a Grok Bot webhook. When a `request.opened` arrives, answer with `answer_request`. See the README host-listener section; never print webhook secrets.
 
 Pairing uses `setup.py` outside the chat. Never put codes/tokens in tool arguments.
 
@@ -56,7 +59,7 @@ Pairing uses `setup.py` outside the chat. Never put codes/tokens in tool argumen
 
 To follow up on a thread this chat did not launch (started in T3 or by another chat), call `attach_thread` with `target`, `threadId` and a stable `requestKey`. It fails, recording nothing, if the thread is not on that target. Nothing is sent to T3. Re-attaching returns the existing record; a thread this chat already launched or attached is returned as is. Pass `threadId` exactly as T3 stores it: a UUID, `mcp:launch:<hex>`, or `thread:delegated-task:<id>` (keep `%` escapes; do not re-encode or lowercase).
 
-After attaching, use `send_to_thread`, `read_thread`, `await_thread` and `delegation_status` as for a launched thread; `list_threads` shows it with `attached: true`. Until you send, reads return the thread's latest round (page with `offset`).
+After attaching, use `send_to_thread`, `answer_request`, `read_thread`, `await_thread` and `delegation_status` as for a launched thread; `list_threads` shows it with `attached: true`. Until you send, reads return the thread's latest round (page with `offset`).
 
 On an attached thread `send_to_thread` defaults to `mode: "queue"`, so your message waits behind the work already running. Pass `mode: "steer"` explicitly only when the message must redirect that work now. The plugin never looks at message content; you decide. Pattern: when your message reports a blocking finding, steer; otherwise leave the mode out and let it queue. For example, Uncle Bob's Bot sends a message whose first line is `uncle-bob: head=<sha> abiertos=<n> bloquea=si` with `mode: "steer"`, and its `bloquea=no` reports without a mode.
 
@@ -66,7 +69,7 @@ Follow-up on a settled thread: `send_to_thread` with the same `threadId`, a new 
 
 For a user-requested message while work is running, use `send_to_thread` with an explicit `mode`:
 
-- `steer` is the default for threads this chat launched (`queue` is the default for attached threads, see above). It changes a running turn's instructions or starts a new turn when idle. The plugin reads only the shell row's activity for this, not the thread. If that row cannot be read, steer fails and tells you to pass `mode: "queue"`; do not retry steer against a snapshot, and do not silently switch modes. T3 may interrupt and restart the provider if native steering is unavailable. Preparation or pending approvals/questions must be resolved first.
+- `steer` is the default for threads this chat launched (`queue` is the default for attached threads, see above). It changes a running turn's instructions or starts a new turn when idle. The plugin reads only the shell row's activity for this, not the thread. If that row cannot be read, steer fails and tells you to pass `mode: "queue"`; do not retry steer against a snapshot, and do not silently switch modes. T3 may interrupt and restart the provider if native steering is unavailable. Preparation must finish first. Pending approvals/questions must be resolved with `answer_request` first; steer will refuse and name that tool.
 - `queue` schedules a later turn behind active work, or starts immediately when idle. It does not read the thread. Queue acceptance is not completion. Read `queuePosition`, `queueHeld`, and `queuedMessages`; a held queue needs the user to resume it in T3.
 
 The old `continue` mode is removed. Use only `steer` or `queue` and never silently substitute one for the other.

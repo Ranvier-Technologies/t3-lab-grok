@@ -30,9 +30,11 @@ REJECTED = ("", " ", UUID + " ", " " + UUID, UUID + "\n", FRONT + "\n", BUILDER 
             "thread:delegated-task:a'b", 'thread:delegated-task:a"b', "thread:delegated-task:a;b", "thread:delegated-task:a?b", "thread:delegated-task:a#b",
             "thread:delegated-task:ä", "thread:other:x", "../" + UUID, "mcp:launch:" + "a" * 32 + "x")
 THREAD_TOOLS = {"attach_thread": "threadId", "send_to_thread": "threadId", "read_thread": "threadId", "await_thread": "threadId",
-                "show_delegation": "threadId", "delegation_status": "threadIds"}
+                "show_delegation": "threadId", "delegation_status": "threadIds", "thread_prs": "threadIds",
+                "answer_request": "threadId"}
 EXTRA = {"attach_thread": {"target": "mac", "requestKey": "k"}, "send_to_thread": {"requestKey": "k", "message": "m"},
-         "show_delegation": {"phase": "handoff"}, "delegation_status": {"moment": "check-in"}}
+         "show_delegation": {"phase": "handoff"}, "delegation_status": {"moment": "check-in"},
+         "answer_request": {"requestKey": "k", "requestId": "rq1"}}
 
 
 def arguments(tool, value):

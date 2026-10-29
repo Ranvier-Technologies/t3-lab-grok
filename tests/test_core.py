@@ -4,7 +4,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from domain import observe, owner_from_meta, resolve_owner, resolve_project
+from domain import linked_prs, observe, owner_from_meta, resolve_owner, resolve_project
 from journal import Journal
 
 
@@ -254,13 +254,16 @@ class Core(unittest.TestCase):
         blank = self.progress({"status": "running", "startedAt": "2026-10-07T17:25:12.085Z"}, [{"text": "  \n "}])
         self.assertEqual((blank["startedAt"], "excerpt" in blank), ("2026-10-07T17:25:12.085Z", False))
 
-    def asking(self, request_kind, items):
+    def asking(self, request_kind, items, created_at=None):
         operation = self.prepare()
         operation["state"] = "accepted"
+        request = {"id": "rq1", "nodeId": "request-node", "kind": request_kind, "status": "pending"}
+        if created_at:
+            request["createdAt"] = created_at
         projection = {"thread": {"id": operation["thread_id"]},
                       "runs": [{"id": "r1", "ordinal": 1, "userMessageId": operation["message_id"], "status": "running"}],
                       "nodes": [{"id": "request-node", "runId": "r1"}],
-                      "runtimeRequests": [{"id": "rq1", "nodeId": "request-node", "kind": request_kind, "status": "pending"}],
+                      "runtimeRequests": [request],
                       "turnItems": [{"runId": "r1", **item} for item in items]}
         return observe(operation, projection)
 
@@ -271,7 +274,7 @@ class Core(unittest.TestCase):
             {"type": "command_execution", "nativeItemRef": codex, "input": "/bin/zsh -lc pwd", "status": "inProgress", "title": None},
             {"type": "approval_request", "nativeItemRef": codex, "requestId": "rq1", "requestKind": "command", "prompt": "/bin/zsh -lc pwd", "title": None, "status": "waiting"},
         ])
-        self.assertEqual((data["status"], data["ask"]), ("waiting_for_approval", {"kind": "command", "text": "/bin/zsh -lc pwd"}))
+        self.assertEqual((data["status"], data["ask"]), ("waiting_for_approval", {"kind": "command", "text": "/bin/zsh -lc pwd", "requestId": "rq1"}))
 
     def test_claude_command_approval_adds_its_description_after_the_command(self):
         claude = {"driver": "claudeAgent", "nativeId": "toolu_01Fjtywu8o2YHe6NtQ64FvfZ", "strength": "strong"}
@@ -279,7 +282,7 @@ class Core(unittest.TestCase):
             {"type": "command_execution", "nativeItemRef": claude, "input": "touch /tmp/t3card/probe/claude-approval-probe.txt", "title": None},
             {"type": "approval_request", "nativeItemRef": claude, "requestId": "rq1", "requestKind": "command", "prompt": "Create probe file", "title": None},
         ])
-        self.assertEqual(data["ask"], {"kind": "command", "text": "touch /tmp/t3card/probe/claude-approval-probe.txt · Create probe file"})
+        self.assertEqual(data["ask"], {"kind": "command", "text": "touch /tmp/t3card/probe/claude-approval-probe.txt · Create probe file", "requestId": "rq1"})
 
     def test_claude_question_asks_with_the_first_question_and_counts_the_rest(self):
         question = {"id": "Which parts should switch to English?", "header": "Scope", "question": "Which parts should switch to English?", "multiSelect": False,
@@ -287,16 +290,47 @@ class Core(unittest.TestCase):
                                 {"label": "Just reply in English", "description": "Keep the card in Spanish."}]}
         item = {"type": "user_input_request", "requestId": "rq1", "nativeItemRef": {"driver": "claudeAgent", "nativeId": "toolu_01Q272m3jCduqUnyVmpvt7g7"},
                 "questions": [question]}
-        data = self.asking("user_input", [item])
-        self.assertEqual((data["status"], data["ask"]), ("waiting_for_input", {"kind": "user_input", "text": "Which parts should switch to English?"}))
+        opened = "2026-10-29T16:42:03.000Z"
+        data = self.asking("user_input", [item], created_at=opened)
+        self.assertEqual(data["status"], "waiting_for_input")
+        self.assertEqual(data["ask"], {
+            "kind": "user_input", "text": "Which parts should switch to English?", "openedAt": opened, "requestId": "rq1",
+            "options": [{"label": "Card UI only (Recommended)", "description": "Translate the card's own labels."},
+                        {"label": "Just reply in English", "description": "Keep the card in Spanish."}]})
         second = {**question, "id": "tone", "question": "Formal or casual?"}
-        self.assertEqual(self.asking("user_input", [{**item, "questions": [question, second]}])["ask"]["text"],
-                         "Which parts should switch to English? (+1 more)")
+        extra = self.asking("user_input", [{**item, "questions": [question, second]}])
+        self.assertEqual(extra["ask"]["text"], "Which parts should switch to English? (+1 more)")
+        self.assertEqual([option["label"] for option in extra["ask"]["options"]],
+                         ["Card UI only (Recommended)", "Just reply in English"])
 
     def test_an_ask_without_linked_text_names_only_its_kind(self):
-        self.assertEqual(self.asking("file-change", [])["ask"], {"kind": "file-change"})
+        self.assertEqual(self.asking("file-change", [])["ask"], {"kind": "file-change", "requestId": "rq1"})
         titled = self.asking("permission", [{"type": "approval_request", "requestId": "rq1", "requestKind": "permission", "prompt": None, "title": "Allow network access"}])
-        self.assertEqual(titled["ask"], {"kind": "permission", "text": "Allow network access"})
+        self.assertEqual(titled["ask"], {"kind": "permission", "text": "Allow network access", "requestId": "rq1"})
         bare = self.asking("permission", [{"type": "approval_request", "requestId": "rq1", "requestKind": "mcp-elicitation", "prompt": "", "title": None}])
-        self.assertEqual(bare["ask"], {"kind": "mcp-elicitation"})
+        self.assertEqual(bare["ask"], {"kind": "mcp-elicitation", "requestId": "rq1"})
         self.assertNotIn("ask", self.progress({"status": "running"}, []))
+
+    def test_approval_ask_carries_its_options_and_opened_at(self):
+        opened = "2026-10-29T17:05:00.000Z"
+        data = self.asking("command", [
+            {"type": "approval_request", "requestId": "rq1", "requestKind": "command", "prompt": "touch probe.txt", "title": None,
+             "options": [{"decision": "accept", "label": "Allow"}, {"decision": "decline", "label": "Deny"}]},
+        ], created_at=opened)
+        self.assertEqual(data["status"], "waiting_for_approval")
+        self.assertEqual(data["ask"], {
+            "kind": "command", "text": "touch probe.txt", "openedAt": opened, "requestId": "rq1",
+            "options": [{"label": "Allow", "decision": "accept"}, {"label": "Deny", "decision": "decline"}]})
+
+    def test_linked_prs_dedupe_shell_and_thread_snapshots(self):
+        snapshot = {"state": "open", "title": "Surface pending asks", "checksState": "passing",
+                    "reviewDecision": "review-required", "isDraft": False}
+        thread = {"pullRequests": [{"repository": "example/repo", "number": 13, "url": "https://github.com/example/repo/pull/13",
+                                    "snapshot": snapshot}],
+                  "linkedPullRequest": {"repository": "example/repo", "number": 13}}
+        self.assertEqual(linked_prs(thread), [{
+            "repository": "example/repo", "number": 13, "state": "open", "title": "Surface pending asks",
+            "checks": "passing", "review": "review-required", "url": "https://github.com/example/repo/pull/13"}])
+        self.assertEqual(linked_prs({"branchPullRequest": {"repository": "example/other", "number": 2, "state": "merged"}}),
+                         [{"repository": "example/other", "number": 2, "state": "merged"}])
+        self.assertEqual(linked_prs({"pullRequests": [{"repository": "example/repo", "url": "javascript:alert(1)"}]}), [])
